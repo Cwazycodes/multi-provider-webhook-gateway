@@ -1,4 +1,4 @@
-"""AWS clients for every function, all with the retry policy of design note section 9."""
+"""AWS clients for every function, all with the retry policy of docs/reliability.md."""
 
 from typing import TYPE_CHECKING
 
@@ -11,8 +11,14 @@ if TYPE_CHECKING:  # boto3-stubs is a dev dependency; Lambda doesn't have it
     from mypy_boto3_sqs import SQSClient
 
 # Standard mode, 3 attempts in all. Config's max_attempts would count retries after
-# the first try, so it would mean 4.
-RETRIES = Config(retries={"mode": "standard", "total_max_attempts": 3})
+# the first try, so it would mean 4. AWS answers in milliseconds, so an attempt that
+# takes 0.5 s to connect or 1 s to answer has stalled: botocore's defaults, 60 s each,
+# would outlast both functions instead of leaving time to retry.
+RETRIES = Config(
+    connect_timeout=0.5,
+    read_timeout=1,
+    retries={"mode": "standard", "total_max_attempts": 3},
+)
 
 
 def make_sqs_client() -> SQSClient:

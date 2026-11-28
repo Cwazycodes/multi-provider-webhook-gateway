@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from cfnlint.decode import decode_str
 
+from webhook_gateway.common.clients import RETRIES
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.processor.idempotency import LOCK
 
@@ -110,11 +111,14 @@ def test_the_processor_runs_at_most_5_at_once_both_reserved_and_from_the_queue()
     assert scaling["MaximumConcurrency"] == processor["ReservedConcurrentExecutions"]
 
 
-def test_the_queue_and_the_claim_lock_both_outlast_the_processor() -> None:
+def test_the_claim_lock_outlasts_the_processor_and_is_gone_before_a_retry() -> None:
     timeout = timedelta(seconds=functions()["ProcessorFunction"]["Timeout"])
+    visibility = timedelta(seconds=properties("EventsQueue")["VisibilityTimeout"])
 
-    assert timedelta(seconds=properties("EventsQueue")["VisibilityTimeout"]) >= 6 * timeout
     assert timeout < LOCK  # a live invocation never loses its claim
+    # A failed attempt leaves its lock behind. The retry must find it expired and take
+    # over, not find it busy and spend one of the message's 5 receives on nothing.
+    assert visibility > LOCK
 
 
 def test_the_main_queue_moves_a_message_to_the_dlq_after_5_receives() -> None:
@@ -122,6 +126,25 @@ def test_the_main_queue_moves_a_message_to_the_dlq_after_5_receives() -> None:
         "deadLetterTargetArn": {"Fn::GetAtt": ["DeadLetterQueue", "Arn"]},
         "maxReceiveCount": 5,
     }
+
+
+def test_a_message_that_always_fails_reaches_the_dlq_15_minutes_after_it_was_first_read() -> None:
+    queue = properties("EventsQueue")
+    # Each failed receive hides the message for the visibility timeout, and the receive
+    # after the 5th moves it instead (docs/reliability.md has the timeline).
+    receives = queue["RedrivePolicy"]["maxReceiveCount"]
+
+    assert receives * timedelta(seconds=queue["VisibilityTimeout"]) == timedelta(minutes=15)
+
+
+def test_a_call_that_keeps_stalling_gives_up_in_time_for_ingest_to_answer_503() -> None:
+    retries: Any = RETRIES  # botocore-stubs declares Config's options only as arguments
+    attempts = retries.retries["total_max_attempts"]
+    stalled = attempts * (retries.connect_timeout + retries.read_timeout)
+    # After a timeout, standard mode waits at most 50 ms, then twice that, and so on.
+    waits = sum(0.05 * 2**retry for retry in range(attempts - 1))
+
+    assert stalled + waits < template()["Globals"]["Function"]["Timeout"]  # ingest's: 5 s
 
 
 def test_queue_timings_follow_the_design_note() -> None:

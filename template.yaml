@@ -25,6 +25,7 @@ Parameters:
     Type: Number
     Default: 5
     MinValue: 2  # the least an SQS event source's MaximumConcurrency accepts
+    MaxValue: 5  # the cost cap: CloudFormation refuses a deploy that passes more
 
 Globals:
   Function:
@@ -120,6 +121,7 @@ Resources:
           Properties:
             Queue: !GetAtt EventsQueue.Arn
             BatchSize: 10
+            # 0 s for now: the load test measures 1-2 s, which the visibility timeout must add.
             MaximumBatchingWindowInSeconds: 0
             # The handler names the messages to retry; the rest of the batch is deleted.
             FunctionResponseTypes: [ReportBatchItemFailures]
@@ -139,8 +141,11 @@ Resources:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: !Sub webhook-gateway-${Stage}-events
-      VisibilityTimeout: 180  # at least six times the processor's 30-second timeout
+      # Six times the processor's 30 s timeout, plus its 0 s batching window: AWS's advice.
+      VisibilityTimeout: 180
       SqsManagedSseEnabled: true
+      # A message that fails every time reaches the DLQ 5 x 180 s, 15 minutes, after its first
+      # receive (docs/reliability.md).
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
         maxReceiveCount: 5

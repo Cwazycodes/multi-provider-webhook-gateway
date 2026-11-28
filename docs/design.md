@@ -143,7 +143,7 @@ One DynamoDB table per stage with on-demand billing. The partition key is `pk` (
  
 Every access is by key, so nothing ever scans the table.
  
-**Raw archive:** `raw/provider=<p>/dt=<YYYY-MM-DD>/hour=<HH>/<batch-id>.jsonl`, with one line per message holding the envelope, the raw body and the header allowlist: the queue message itself. The hour is when ingest received the event, in UTC, so every copy of a message lands in the same partition. Objects expire after 30 days.. Objects expire after 30 days. A retried batch may be archived twice; each line carries its idempotency key, so duplicates are easy to drop.
+**Raw archive:** `raw/provider=<p>/dt=<YYYY-MM-DD>/hour=<HH>/<batch-id>.jsonl`, with one line per message holding the envelope, the raw body and the header allowlist: the queue message itself. The hour is when ingest received the event, in UTC, so every copy of a message lands in the same partition. Objects expire after 30 days. A retried batch may be archived twice; each line carries its idempotency key, so duplicates are easy to drop.
  
 ## 9. Retries and limits (starting values)
  
@@ -152,14 +152,13 @@ Every access is by key, so nothing ever scans the table.
 | Ingest timeout and memory | 5 s, 256 MB | it only verifies and enqueues |
 | Processor timeout and memory | 30 s, 256 MB | a batch is at most 10 messages of key-based writes |
 | Batch size and batching window | 10, 0 s | the load test measures 1–2 s windows |
-| Queue visibility timeout | 180 s | at least six times the processor timeout |
-| `maxReceiveCount` | 5 | a message that keeps failing reaches the DLQ after about 15 minutes |
-| DLQ retention | 14 days | time to notice, fix and replay |
-| Claim lock | 60 s | longer than the processor timeout |
-| boto3 retries | standard mode, 3 attempts | no hand-written sleep loops |
-| Ingest concurrency | reserved, 10 | caps spend; raised with the throttle for the load test |
-| Processor concurrency | `MaximumConcurrency` 5 on the event source, reserved 5 | caps spend without throttling the SQS pollers |
+| Queue visibility timeout | 180 s | at least six times the processor timeout, plus the batching window |
+| Claim lock | 60 s | longer than the processor timeout, shorter than the visibility timeout |
+| boto3 retries | standard mode, 3 attempts, 0.5 s to connect and 1 s to answer | no hand-written sleep loops; a stalled call gives up inside ingest's 5 s |
+| Processor concurrency | `MaximumConcurrency` 5 on the event source, reserved 5, from one parameter that allows 2–5 | caps spend without throttling the SQS pollers |
 | API throttling | 20 requests/s, burst 40 | raised only for the load test |
+
+[`docs/reliability.md`](reliability.md) explains each of these, shows where each kind of failure goes, and lists the tests that keep them in place.
  
 ## 10. Security
  

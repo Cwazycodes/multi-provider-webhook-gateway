@@ -1,4 +1,4 @@
-"""Cost and safety guardrails over template.yaml, as rules for every resource of a type (WG-14).
+"""Cost, safety and retry guardrails over template.yaml, as rules for each type (WG-14, WG-18).
 
 A rule names the resource types it covers, so it applies to the first table or bucket
 the moment a later ticket adds one. A failure names the resource, its line and the
@@ -7,6 +7,7 @@ rule it broke.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from math import inf
 from pathlib import Path
 from typing import Any
 
@@ -126,6 +127,78 @@ def aborts_stalled_uploads(bucket: Resource) -> bool:
     )
 
 
+def sqs_sources(function: Resource) -> list[Mapping[str, Any]]:
+    """The properties of each SQS event that invokes `function`."""
+    events = function.properties.get("Events", {}).values()
+    return [event.get("Properties", {}) for event in events if event.get("Type") == "SQS"]
+
+
+def readers(queue: Resource) -> list[tuple[Resource, Mapping[str, Any]]]:
+    """Each function `queue` invokes, with the properties of the SQS event between them."""
+    arn = {"Fn::GetAtt": [queue.name, "Arn"]}
+    return [
+        (function, source)
+        for function in resources(queue.template)
+        if function.type in FUNCTIONS
+        for source in sqs_sources(function)
+        if source.get("Queue") == arn
+    ]
+
+
+def outlasts_its_readers(queue: Resource) -> bool:
+    """AWS's advice: six times each reader's timeout, plus its batching window."""
+    visibility = queue.properties.get("VisibilityTimeout", 30)  # SQS's default
+    for function, source in readers(queue):
+        timeout = function.properties.get("Timeout", 3)  # Lambda's default
+        window = source.get("MaximumBatchingWindowInSeconds", 0)
+        if visibility < 6 * timeout + window:
+            return False
+    return True
+
+
+def redrives_after_5_receives(queue: Resource) -> bool:
+    """AWS's advice for a queue a function reads: a DLQ, but only after 5 receives or more."""
+    receives = queue.properties.get("RedrivePolicy", {}).get("maxReceiveCount", 0)
+    return not readers(queue) or receives >= 5
+
+
+def parameter(resource: Resource, value: Any) -> Mapping[str, Any] | None:
+    """The parameter `value` refers to, if it's a !Ref to one."""
+    if isinstance(value, Mapping) and "Ref" in value:
+        found: Mapping[str, Any] = resource.template.get("Parameters", {}).get(value["Ref"], {})
+        return found
+    return None
+
+
+def least(resource: Resource, value: Any) -> float:
+    """The smallest `value` can be: a number is itself, a parameter whatever its MinValue allows."""
+    found = parameter(resource, value)
+    smallest: float = value if found is None else found.get("MinValue", -inf)
+    return smallest
+
+
+def most(resource: Resource, value: Any) -> float:
+    """The largest `value` can be: a number is itself, a parameter whatever its MaxValue allows."""
+    found = parameter(resource, value)
+    largest: float = value if found is None else found.get("MaxValue", inf)
+    return largest
+
+
+def concurrency_caps(function: Resource) -> list[Any]:
+    """Each SQS event source's MaximumConcurrency: inf where it has none."""
+    scaling = [source.get("ScalingConfig", {}) for source in sqs_sources(function)]
+    return [config.get("MaximumConcurrency", inf) for config in scaling]
+
+
+def reserves_enough_for_its_queues(function: Resource) -> bool:
+    """AWS's advice: reserved concurrency at least the caps of all its SQS event sources."""
+    reserved = function.properties.get("ReservedConcurrentExecutions", 0)
+    caps = concurrency_caps(function)
+    if caps == [reserved]:  # one cap, the very value reserved: equal whatever a deploy passes
+        return True
+    return least(function, reserved) >= sum(most(function, cap) for cap in caps)
+
+
 def tagged(resource: Resource) -> bool:
     tags = resource.properties.get("Tags", {})
     if isinstance(tags, list):  # plain CloudFormation: [{Key, Value}]; SAM: a map
@@ -178,6 +251,31 @@ RULES = [
         "every HTTP API throttles its default route",
         HTTP_APIS,
         throttled,
+    ),
+    # Queues and the functions they invoke (docs/reliability.md)
+    Rule(
+        "queue-outlasts-readers",
+        "every queue hides a message for 6 times its reader's timeout, plus the batching window",
+        QUEUES,
+        outlasts_its_readers,
+    ),
+    Rule(
+        "queue-redrives",
+        "every queue a function reads moves a message to a DLQ, after at least 5 receives",
+        QUEUES,
+        redrives_after_5_receives,
+    ),
+    Rule(
+        "queue-concurrency-cap",
+        "every SQS event source caps its concurrency at 5, whatever a deploy passes",
+        FUNCTIONS,
+        lambda r: all(most(r, cap) <= 5 for cap in concurrency_caps(r)),
+    ),
+    Rule(
+        "reserved-covers-queues",
+        "every function reserves at least the concurrency its SQS event sources may use",
+        FUNCTIONS,
+        reserves_enough_for_its_queues,
     ),
     # Things that cost money just by existing
     Rule(
@@ -341,6 +439,44 @@ def aborting_after(days: int) -> dict[str, Any]:
     return BUCKET_RULE | {"AbortIncompleteMultipartUpload": {"DaysAfterInitiation": days}}
 
 
+def sqs(queue: str, **source: Any) -> dict[str, Any]:
+    """A SAM function's SQS event, reading `queue`, with `source`'s other properties."""
+    return {"Type": "SQS", "Properties": {"Queue": {"Fn::GetAtt": [queue, "Arn"]}} | source}
+
+
+def read_by(function: Mapping[str, Any], queue: Mapping[str, Any], **source: Any) -> dict[str, Any]:
+    """Thing, a queue, and Reader, a function its SQS event invokes."""
+    reader = dict(function) | {"Events": {"Batches": sqs("Thing", **source)}}
+    return {
+        "Resources": {
+            "Thing": {"Type": "AWS::SQS::Queue", "Properties": dict(queue)},
+            "Reader": {"Type": SAM_FUNCTION, "Properties": reader},
+        }
+    }
+
+
+def reading(function: Mapping[str, Any], **source: Any) -> dict[str, Any]:
+    """Thing, a function that an SQS event invokes."""
+    return one(SAM_FUNCTION, dict(function) | {"Events": {"Batches": sqs("Queue", **source)}})
+
+
+def capped(cap: Any) -> dict[str, Any]:
+    return {"ScalingConfig": {"MaximumConcurrency": cap}}
+
+
+def redrive(receives: int) -> dict[str, Any]:
+    target = {"Fn::GetAtt": ["DeadLetters", "Arn"]}
+    return {"RedrivePolicy": {"deadLetterTargetArn": target, "maxReceiveCount": receives}}
+
+
+LIMIT = {"Ref": "Limit"}
+
+
+def with_limit(allowed: Mapping[str, int], template: dict[str, Any]) -> dict[str, Any]:
+    """`template` with Limit, a Number parameter: `allowed` says what a deploy may pass."""
+    return template | {"Parameters": {"Limit": {"Type": "Number", "Default": 5} | dict(allowed)}}
+
+
 BREAKS = [
     pytest.param("arm64", one(SAM_FUNCTION, {"Architectures": ["x86_64"]}), id="arm64-x86"),
     pytest.param("arm64", one("AWS::Lambda::Function", {}), id="arm64-lambda-default"),
@@ -444,6 +580,55 @@ BREAKS = [
         one("AWS::S3::Bucket", lifecycle(aborting_after(1) | {"Status": "Disabled"})),
         id="bucket-abort-rule-disabled",
     ),
+    pytest.param(
+        "queue-outlasts-readers",
+        read_by({"Timeout": 30}, {"VisibilityTimeout": 179}),
+        id="visibility-under-6x",
+    ),
+    pytest.param(
+        "queue-outlasts-readers", read_by({"Timeout": 30}, {}), id="visibility-sqs-default"
+    ),
+    pytest.param(
+        "queue-outlasts-readers",
+        with_globals("Function", {"Timeout": 30}, read_by({}, {"VisibilityTimeout": 179})),
+        id="visibility-under-6x-global-timeout",
+    ),
+    pytest.param(
+        "queue-outlasts-readers",
+        read_by({"Timeout": 30}, {"VisibilityTimeout": 180}, MaximumBatchingWindowInSeconds=2),
+        id="visibility-without-the-window",
+    ),
+    pytest.param("queue-redrives", read_by({}, {}), id="queue-without-dlq"),
+    pytest.param("queue-redrives", read_by({}, redrive(4)), id="dlq-after-4-receives"),
+    pytest.param("queue-concurrency-cap", reading({}), id="queue-uncapped"),
+    pytest.param("queue-concurrency-cap", reading({}, **capped(6)), id="queue-cap-6"),
+    pytest.param(
+        "queue-concurrency-cap",
+        with_limit({"MinValue": 2}, reading({}, **capped(LIMIT))),
+        id="queue-cap-a-deploy-can-raise",
+    ),
+    pytest.param(
+        "reserved-covers-queues",
+        reading({"ReservedConcurrentExecutions": 4}, **capped(5)),
+        id="reserved-below-cap",
+    ),
+    pytest.param("reserved-covers-queues", reading({}, **capped(5)), id="reserved-none"),
+    pytest.param(
+        "reserved-covers-queues",
+        with_limit({}, reading({"ReservedConcurrentExecutions": LIMIT}, **capped(5))),
+        id="reserved-a-deploy-can-lower",
+    ),
+    pytest.param(
+        "reserved-covers-queues",
+        one(
+            SAM_FUNCTION,
+            {
+                "ReservedConcurrentExecutions": 5,
+                "Events": {"A": sqs("A", **capped(3)), "B": sqs("B", **capped(3))},
+            },
+        ),
+        id="reserved-below-two-caps",
+    ),
     pytest.param("tagged", one("AWS::SQS::Queue", {}), id="queue-untagged"),
     pytest.param(
         "tagged",
@@ -484,6 +669,32 @@ KEEPS = [
         "bucket-aborts-uploads",
         one("AWS::S3::Bucket", lifecycle(aborting_after(1))),
         id="bucket-aborts-after-1-day",
+    ),
+    pytest.param(
+        "queue-outlasts-readers",
+        read_by({"Timeout": 30}, {"VisibilityTimeout": 182}, MaximumBatchingWindowInSeconds=2),
+        id="visibility-6x-plus-the-window",
+    ),
+    pytest.param("queue-outlasts-readers", read_by({}, {}), id="sqs-and-lambda-defaults"),
+    pytest.param("queue-outlasts-readers", one("AWS::SQS::Queue", {}), id="queue-nothing-reads"),
+    pytest.param("queue-redrives", read_by({}, redrive(5)), id="dlq-after-5-receives"),
+    pytest.param("queue-redrives", one("AWS::SQS::Queue", {}), id="the-dlq-itself"),
+    pytest.param(
+        "queue-concurrency-cap",
+        with_limit({"MinValue": 2, "MaxValue": 5}, reading({}, **capped(LIMIT))),
+        id="queue-cap-at-most-5",
+    ),
+    pytest.param(
+        "reserved-covers-queues",
+        with_limit(
+            {"MinValue": 2}, reading({"ReservedConcurrentExecutions": LIMIT}, **capped(LIMIT))
+        ),
+        id="reserved-and-cap-one-parameter",
+    ),
+    pytest.param(
+        "reserved-covers-queues",
+        with_limit({"MinValue": 5}, reading({"ReservedConcurrentExecutions": LIMIT}, **capped(5))),
+        id="reserved-at-least-the-cap",
     ),
 ]
 
