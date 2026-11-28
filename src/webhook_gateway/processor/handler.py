@@ -1,22 +1,25 @@
-"""The processor function: claim, apply and complete each message of an SQS batch.
+"""The processor function: archive an SQS batch, then claim, apply and complete each message.
 
 One message's failure never makes the others retry: the response names only the
-messages SQS should deliver again (design note section 4).
+messages SQS should deliver again (design note section 4). The archive is the
+exception, since nothing is applied before its raw copy is kept.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from aws_lambda_powertools import Logger
 from pydantic import ValidationError
 
-from webhook_gateway.common.clients import make_dynamodb_client, make_sqs_client
+from webhook_gateway.common.clients import make_dynamodb_client, make_s3_client, make_sqs_client
 from webhook_gateway.common.errors import Disposition, PermanentError, disposition
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
 from webhook_gateway.common.settings import Settings
+from webhook_gateway.processor.archive import Archive
 from webhook_gateway.processor.idempotency import Claim, EventRecords
 from webhook_gateway.processor.subjects import Subjects
 
@@ -31,24 +34,42 @@ class Processor:
 
     records: EventRecords
     subjects: Subjects
+    archive: Archive
     sqs: SQSClient
     dead_letter_queue_url: str
     logger: Logger
 
     def handle(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """One batch from Lambda's SQS trigger in; the messages to deliver again out."""
-        retry = [record["messageId"] for record in event["Records"] if not self._settle(record)]
+        records = event["Records"]
+        messages = [decode(record["body"]) for record in records]
+        batch_id = str(uuid4())  # names the batch's archive objects, and is on each log line
+        with self.logger.append_context_keys(batch_id=batch_id):
+            try:
+                self.archive.store(batch_id, [m for m in messages if isinstance(m, QueueMessage)])
+            except Exception:
+                # Raising fails the whole batch, none of it applied yet: SQS delivers it all
+                # again, and Lambda counts an error for the alarms to see.
+                self.logger.exception("archive_failed")
+                raise
+            retry = [
+                record["messageId"]
+                for record, message in zip(records, messages, strict=True)
+                if not self._settle(record, message)
+            ]
         return {"batchItemFailures": [{"itemIdentifier": message_id} for message_id in retry]}
 
-    def _settle(self, record: Mapping[str, Any]) -> bool:
+    def _settle(self, record: Mapping[str, Any], message: QueueMessage | PermanentError) -> bool:
         """Process one message. True means SQS can delete it; False, deliver it again."""
         with self.logger.append_context_keys(
             message_id=record["messageId"],
             correlation_id=_attribute(record, "correlation_id"),
             provider=_attribute(record, "provider"),
         ):
+            if isinstance(message, PermanentError):
+                return self._failed(record, message)
+            envelope = message.envelope
             try:
-                envelope = decode(record["body"]).envelope
                 run = self.records.run_once(envelope, self.subjects.apply)
             except Exception as error:  # every failure stays with its own message: see _failed
                 return self._failed(record, error)
@@ -92,15 +113,16 @@ class Processor:
         )
 
 
-def decode(body: str) -> QueueMessage:
-    """The message ingest sent, or a PermanentError: a retry would read the same bytes."""
+def decode(body: str) -> QueueMessage | PermanentError:
+    """The message ingest sent, or why it isn't one: permanent, as a retry reads the same bytes."""
     try:
         return QueueMessage.model_validate_json(body)
     except ValidationError as error:
         first = error.errors()[0]
         where = ".".join(str(part) for part in first["loc"]) or "the top level"
-        # from None: a chained ValidationError would carry pieces of the body into the logs.
-        raise PermanentError(f"not a queue message: {first['type']} at {where}") from None
+        # The type and place only: the error's input is a piece of the body. Returned, not
+        # raised, so no traceback ever chains the ValidationError to it.
+        return PermanentError(f"not a queue message: {first['type']} at {where}")
 
 
 def _attribute(record: Mapping[str, Any], name: str) -> str | None:
@@ -114,6 +136,7 @@ def create_processor(settings: Settings) -> Processor:
     return Processor(
         records=EventRecords(dynamodb, settings.table_name),
         subjects=Subjects(dynamodb, settings.table_name),
+        archive=Archive(make_s3_client(), settings.archive_bucket),
         sqs=make_sqs_client(),
         dead_letter_queue_url=settings.dead_letter_queue_url,
         logger=make_logger("processor", settings.stage),

@@ -154,6 +154,30 @@ def test_point_in_time_recovery_is_off_until_production() -> None:
     }
 
 
+# The archive (design note sections 8 and 12) ------------------------------------------
+
+
+def test_the_archive_bucket_is_named_for_its_stage_and_account() -> None:
+    # Bucket names are global: the account ID keeps this one free, and !Sub keeps the ID
+    # itself out of the repo (design note section 10).
+    assert properties("ArchiveBucket")["BucketName"] == {
+        "Fn::Sub": "webhook-gateway-${Stage}-archive-${AWS::AccountId}"
+    }
+
+
+def test_archived_objects_expire_after_30_days_and_stalled_uploads_after_1() -> None:
+    assert properties("ArchiveBucket")["LifecycleConfiguration"] == {
+        "Rules": [
+            {
+                "Id": "expire-after-30-days",
+                "Status": "Enabled",
+                "ExpirationInDays": 30,
+                "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+            }
+        ]
+    }
+
+
 # Wiring ---------------------------------------------------------------------------------
 
 
@@ -171,7 +195,7 @@ def test_the_processor_is_fed_by_the_main_queue_and_reports_partial_failures() -
     assert source["Properties"]["FunctionResponseTypes"] == ["ReportBatchItemFailures"]
 
 
-def test_the_processor_may_write_the_table_and_send_to_the_dlq_and_nothing_else() -> None:
+def test_the_processor_may_write_the_table_the_archive_and_the_dlq_and_nothing_else() -> None:
     assert functions()["ProcessorFunction"]["Policies"] == [
         {
             "Version": "2012-10-17",
@@ -180,7 +204,12 @@ def test_the_processor_may_write_the_table_and_send_to_the_dlq_and_nothing_else(
                     "Effect": "Allow",
                     "Action": ["dynamodb:PutItem", "dynamodb:UpdateItem"],
                     "Resource": {"Fn::GetAtt": ["EventsTable", "Arn"]},
-                }
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:PutObject"],
+                    "Resource": {"Fn::Sub": "${ArchiveBucket.Arn}/raw/*"},
+                },
             ],
         },
         {"SQSSendMessagePolicy": {"QueueName": {"Fn::GetAtt": ["DeadLetterQueue", "QueueName"]}}},
@@ -201,6 +230,7 @@ def test_every_function_gets_every_setting() -> None:
     assert variables["QUEUE_URL"] == {"Ref": "EventsQueue"}
     assert variables["DEAD_LETTER_QUEUE_URL"] == {"Ref": "DeadLetterQueue"}
     assert variables["TABLE_NAME"] == {"Ref": "EventsTable"}
+    assert variables["ARCHIVE_BUCKET"] == {"Ref": "ArchiveBucket"}
     assert variables["PARAMETER_PATH"] == {"Fn::Sub": "/webhook-gateway/${Stage}"}
 
 

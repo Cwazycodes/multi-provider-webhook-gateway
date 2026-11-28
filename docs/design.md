@@ -63,7 +63,7 @@ flowchart LR
 1. The HTTP API applies stage throttling and passes `POST /webhooks/{provider}` to the ingest function.
 2. Ingest looks up the provider and checks the body size. It verifies the signature over the raw bytes, then parses and validates the JSON and builds the envelope.
 3. Ingest sends one SQS message: the envelope, the base64 raw body and an allowlist of provider headers. It then returns 202 with the `event_id`.
-4. The processor receives batches of up to 10. It archives the batch to S3 as one JSON Lines object. Then, for each record, it claims the idempotency key, applies the event and marks it complete.
+4. The processor receives batches of up to 10. It archives the batch to S3 as JSON Lines, one object per provider and hour (usually just one); if that fails, the whole batch goes back to the queue. Then, for each record, it claims the idempotency key, applies the event and marks it complete.
 5. Transient failures go back to the queue through partial batch responses, and SQS moves a message to the DLQ after 5 receives. Permanent failures go to the DLQ straight away with the error attached.
 6. The replay tool moves selected DLQ messages back to the main queue. Because processing is idempotent, replaying the same message twice is harmless.
 ## 5. Response table
@@ -143,7 +143,7 @@ One DynamoDB table per stage with on-demand billing. The partition key is `pk` (
  
 Every access is by key, so nothing ever scans the table.
  
-**Raw archive:** `raw/provider=<p>/dt=<YYYY-MM-DD>/hour=<HH>/<batch-id>.jsonl`, with one line per message holding the envelope, the raw body and the header allowlist. Objects expire after 30 days. A retried batch may be archived twice; each line carries its idempotency key, so duplicates are easy to drop.
+**Raw archive:** `raw/provider=<p>/dt=<YYYY-MM-DD>/hour=<HH>/<batch-id>.jsonl`, with one line per message holding the envelope, the raw body and the header allowlist: the queue message itself. The hour is when ingest received the event, in UTC, so every copy of a message lands in the same partition. Objects expire after 30 days.. Objects expire after 30 days. A retried batch may be archived twice; each line carries its idempotency key, so duplicates are easy to drop.
  
 ## 9. Retries and limits (starting values)
  

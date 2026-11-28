@@ -1,7 +1,8 @@
-"""The processor function: one SQS batch in, only the failed message IDs out (WG-16).
+"""The processor function: one SQS batch in, only the failed message IDs out (WG-16, WG-17).
 
-Batches are shaped as Lambda's SQS trigger passes them, and the table and both queues
-are moto's. Every envelope() is a fresh delivery: a new event_id, and the key it's given.
+Batches are shaped as Lambda's SQS trigger passes them, and the table, both queues and
+the archive are moto's. Every envelope() is a fresh delivery: a new event_id, and the
+key it's given.
 """
 
 import dataclasses
@@ -17,10 +18,11 @@ import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 from mypy_boto3_dynamodb import DynamoDBClient
 
-from webhook_gateway.common.clients import make_sqs_client
+from webhook_gateway.common.clients import make_s3_client, make_sqs_client
 from webhook_gateway.common.envelope import Envelope, EventType, Provider
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.processor.archive import Archive
 from webhook_gateway.processor.handler import Processor, handler, processor_from_environment
 from webhook_gateway.processor.idempotency import EventRecords
 from webhook_gateway.processor.subjects import Subjects
@@ -55,13 +57,18 @@ def stream() -> io.StringIO:
 
 @pytest.fixture
 def processor(
-    dynamodb: DynamoDBClient, dead_letter_queue: str, clock: Clock, stream: io.StringIO
+    dynamodb: DynamoDBClient,
+    archive_bucket: str,
+    dead_letter_queue: str,
+    clock: Clock,
+    stream: io.StringIO,
 ) -> Processor:
     # A fresh service name per test: Powertools sets up each name once per process.
     logger = make_logger(f"test-{uuid4().hex[:8]}", stage="test", stream=stream)
     return Processor(
         records=EventRecords(dynamodb, TABLE, clock),
         subjects=Subjects(dynamodb, TABLE, clock),
+        archive=Archive(make_s3_client(), archive_bucket),
         sqs=make_sqs_client(),
         dead_letter_queue_url=dead_letter_queue,
         logger=logger,
@@ -73,23 +80,27 @@ def envelope(
     occurred_at: datetime = START,
     key: str = "evt_1",
     subject: str = "pi_1",
+    provider: Provider = Provider.STRIPE,
+    received_at: datetime = START,
 ) -> Envelope:
     return Envelope(
         schema_version=1,
         event_id=uuid4(),
-        idempotency_key=f"stripe:{key}",
-        provider=Provider.STRIPE,
+        idempotency_key=f"{provider}:{key}",
+        provider=provider,
         provider_event_id=key,
         event_type=event_type,
-        subject_id=f"stripe:{subject}",
+        subject_id=f"{provider}:{subject}",
         occurred_at=occurred_at,
-        received_at=START,
+        received_at=received_at,
         correlation_id=f"request-{key}",
         data={},
     )
 
 
-def record(body: str, correlation_id: str = "request-1") -> dict[str, Any]:
+def record(
+    body: str, correlation_id: str = "request-1", provider: str = "stripe"
+) -> dict[str, Any]:
     """One record of a batch from Lambda's SQS trigger, with ingest's message attributes."""
 
     def text(value: str) -> dict[str, Any]:
@@ -105,17 +116,17 @@ def record(body: str, correlation_id: str = "request-1") -> dict[str, Any]:
         "receiptHandle": f"handle-{uuid4().hex}",
         "body": body,
         "attributes": {"ApproximateReceiveCount": "1", "SentTimestamp": "1794909600000"},
-        "messageAttributes": {"correlation_id": text(correlation_id), "provider": text("stripe")},
+        "messageAttributes": {"correlation_id": text(correlation_id), "provider": text(provider)},
         "eventSource": "aws:sqs",
         "eventSourceARN": "arn:aws:sqs:eu-west-2:000000000000:webhook-gateway-test-events",
         "awsRegion": "eu-west-2",
     }
 
 
-def queued(event: Envelope) -> dict[str, Any]:
-    """The record for the message ingest sends for `event`."""
-    body = QueueMessage.of(event, b'{"id": "evt"}', {}).model_dump_json()
-    return record(body, correlation_id=event.correlation_id)
+def queued(event: Envelope, body: bytes = b'{"id": "evt"}') -> dict[str, Any]:
+    """The record for the message ingest sends for `event`, whose request had `body`."""
+    message = QueueMessage.of(event, body, {}).model_dump_json()
+    return record(message, correlation_id=event.correlation_id, provider=event.provider)
 
 
 def batch(*records: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +159,17 @@ def dead_letters(queue_url: str) -> list[tuple[str, dict[str, str]]]:
         (m["Body"], {k: v["StringValue"] for k, v in m.get("MessageAttributes", {}).items()})
         for m in received.get("Messages", [])
     ]
+
+
+def archived(bucket: str) -> dict[str, list[bytes]]:
+    """Each archived object, by key, as the raw body of each line, in order."""
+    s3 = boto3.client("s3")
+    keys = [o["Key"] for o in s3.list_objects_v2(Bucket=bucket).get("Contents", [])]
+    objects = {k: s3.get_object(Bucket=bucket, Key=k)["Body"].read().decode() for k in keys}
+    return {
+        k: [QueueMessage.model_validate_json(line).body() for line in text.splitlines()]
+        for k, text in objects.items()
+    }
 
 
 def lines(stream: io.StringIO) -> list[dict[str, Any]]:
@@ -227,6 +249,71 @@ def test_an_older_event_arriving_later_never_regresses_the_state(
 
     assert table(dynamodb)["SUBJECT#stripe:pi_1"]["state"] == "refunded"
     assert table(dynamodb)["EVENT#stripe:evt_1"]["outcome"] == "stale"
+
+
+# Archiving -------------------------------------------------------------------------------
+
+THROTTLING = ClientError({"Error": {"Code": "ThrottlingException"}}, "UpdateItem")
+
+
+def test_the_batch_is_archived_before_any_event_in_it_is_applied(
+    processor: Processor, dynamodb: DynamoDBClient
+) -> None:
+    tables_at_put: list[dict[str, dict[str, str]]] = []
+
+    def look(**_: Any) -> None:
+        tables_at_put.append(table(dynamodb))
+
+    processor.archive.s3.meta.events.register("before-parameter-build.s3.PutObject", look)
+    processor.handle(batch(queued(envelope(key="evt_1")), queued(envelope(key="evt_2"))))
+
+    assert tables_at_put == [{}]  # one PUT for the batch, made while the table was empty
+
+
+def test_an_event_that_fails_later_still_has_its_raw_copy_and_a_retry_adds_another(
+    processor: Processor, dynamodb: DynamoDBClient, archive_bucket: str, clock: Clock
+) -> None:
+    body = b'{"id": "evt_1", "type": "payment_intent.succeeded"}'
+    paid = queued(envelope(), body)
+    fail_once(dynamodb, THROTTLING, applying_to("stripe:pi_1"))
+
+    assert processor.handle(batch(paid)) == failed(paid)
+    assert list(archived(archive_bucket).values()) == [[body]]
+
+    clock.now += LOCK
+    assert processor.handle(batch(paid)) == failed()
+    assert list(archived(archive_bucket).values()) == [[body], [body]]  # a new object each time
+
+
+def test_if_the_archive_cant_be_written_the_whole_batch_goes_back_with_nothing_done(
+    processor: Processor,
+    dynamodb: DynamoDBClient,
+    dead_letter_queue: str,
+    archive_bucket: str,
+    stream: io.StringIO,
+) -> None:
+    left = [ClientError({"Error": {"Code": "SlowDown"}}, "PutObject")]
+
+    def refuse(**_: Any) -> None:  # as if boto3 had given up after its 3 attempts
+        if left:
+            raise left.pop()
+
+    processor.archive.s3.meta.events.register("before-parameter-build.s3.PutObject", refuse)
+    deliveries = batch(queued(envelope()), record("{not json"))
+
+    with pytest.raises(ClientError, match="SlowDown"):
+        processor.handle(deliveries)
+    assert table(dynamodb) == {}
+    assert dead_letters(dead_letter_queue) == []
+    assert archived(archive_bucket) == {}
+    (line,) = lines(stream)
+    assert {"message": "archive_failed", "exception_name": "ClientError"}.items() <= line.items()
+    assert "batch_id" in line
+
+    # A raise fails the whole batch: Lambda counts an error, and SQS delivers it all again.
+    assert processor.handle(deliveries) == failed()
+    assert table(dynamodb)["EVENT#stripe:evt_1"]["outcome"] == "applied"
+    assert len(dead_letters(dead_letter_queue)) == 1
 
 
 # Failing: only the failed IDs go back ----------------------------------------------------
@@ -371,11 +458,66 @@ def test_a_mixed_batch_leaves_exactly_the_expected_table_and_dlq(
     ]
 
 
+# Bodies exactly as providers might send them: spacing, CRLF, non-ASCII.
+PUSHED = b'{"ref": "refs/heads/main",  "after": "d4c1"}\n'
+ORDERED = '{"id": 820982911946154508, "note": "Caf\u00e9 \u2615"}'.encode()
+SUCCEEDED = b'{\r\n  "id": "evt_1"\r\n}'
+REFUNDED = b'{"id": "evt_2"}'
+AT_MIDNIGHT = b'{"id": "evt_3"}'
+
+
+def test_after_a_batch_the_archive_holds_every_raw_body_under_its_partition(
+    processor: Processor, archive_bucket: str, stream: io.StringIO
+) -> None:
+    github, shopify = Provider.GITHUB, Provider.SHOPIFY
+    pushed = envelope(EventType.CODE_PUSHED, key="d-1", subject="octo/hello", provider=github)
+    ordered = envelope(
+        EventType.ORDER_PAID,
+        key="o-1",
+        subject="o-1",
+        provider=shopify,
+        received_at=START + timedelta(minutes=59, seconds=59),
+    )
+    succeeded = envelope(key="evt_1")
+    again = envelope(key="evt_1", received_at=START + timedelta(minutes=5))  # a duplicate
+    refunded = envelope(
+        EventType.PAYMENT_REFUNDED,
+        START + timedelta(hours=1),
+        key="evt_2",
+        received_at=START + timedelta(hours=1),
+    )
+    at_midnight = envelope(key="evt_3", subject="pi_3", received_at=START + timedelta(hours=14))
+    deliveries = [
+        queued(pushed, PUSHED),
+        queued(ordered, ORDERED),
+        queued(succeeded, SUCCEEDED),
+        record("{not json"),  # not a queue message: its copy is the one in the DLQ
+        queued(again, SUCCEEDED),
+        queued(refunded, REFUNDED),
+        queued(at_midnight, AT_MIDNIGHT),
+    ]
+
+    assert processor.handle(batch(*deliveries)) == failed()
+
+    batch_id = lines(stream)[0]["batch_id"]
+    assert archived(archive_bucket) == {
+        f"raw/provider=github/dt=2026-11-17/hour=10/{batch_id}.jsonl": [PUSHED],
+        f"raw/provider=shopify/dt=2026-11-17/hour=10/{batch_id}.jsonl": [ORDERED],
+        f"raw/provider=stripe/dt=2026-11-17/hour=10/{batch_id}.jsonl": [SUCCEEDED, SUCCEEDED],
+        f"raw/provider=stripe/dt=2026-11-17/hour=11/{batch_id}.jsonl": [REFUNDED],
+        f"raw/provider=stripe/dt=2026-11-18/hour=00/{batch_id}.jsonl": [AT_MIDNIGHT],
+    }
+
+
 # Logs and wiring -------------------------------------------------------------------------
 
 
 def test_each_message_logs_one_line_bound_to_its_correlation_id(
-    processor: Processor, dynamodb: DynamoDBClient, stream: io.StringIO, clock: Clock
+    processor: Processor,
+    dynamodb: DynamoDBClient,
+    archive_bucket: str,
+    stream: io.StringIO,
+    clock: Clock,
 ) -> None:
     paid = envelope()
     busy = envelope(key="evt_2")
@@ -402,11 +544,17 @@ def test_each_message_logs_one_line_bound_to_its_correlation_id(
     assert {"message": "busy", "correlation_id": "request-evt_2"}.items() <= waiting.items()
     assert {"message": "processed", "claim": "duplicate"}.items() <= duplicate.items()
     assert "outcome" not in duplicate
+    # Every line names the batch, and so the archive object that holds its raw copy.
+    (batch_id,) = {line["batch_id"] for line in lines(stream)}
+    assert [key.rpartition("/")[2] for key in archived(archive_bucket)] == [f"{batch_id}.jsonl"]
 
 
 @pytest.fixture
 def environment(
-    dynamodb: DynamoDBClient, dead_letter_queue: str, monkeypatch: pytest.MonkeyPatch
+    dynamodb: DynamoDBClient,
+    archive_bucket: str,
+    dead_letter_queue: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[None]:
     settings = {
         "STAGE": "dev",
@@ -414,7 +562,7 @@ def environment(
         "QUEUE_URL": dead_letter_queue.replace("dlq", "events"),
         "DEAD_LETTER_QUEUE_URL": dead_letter_queue,
         "TABLE_NAME": TABLE,
-        "ARCHIVE_BUCKET": "webhook-gateway-dev-archive",
+        "ARCHIVE_BUCKET": archive_bucket,
     }
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
@@ -424,7 +572,7 @@ def environment(
 
 
 def test_the_entry_point_builds_one_processor_from_the_settings(
-    environment: None, dynamodb: DynamoDBClient, dead_letter_queue: str
+    environment: None, dynamodb: DynamoDBClient, archive_bucket: str, dead_letter_queue: str
 ) -> None:
     paid, poison = queued(envelope()), record("{not json")
 
@@ -433,3 +581,4 @@ def test_the_entry_point_builds_one_processor_from_the_settings(
     assert processor_from_environment.cache_info().misses == 1  # built once, used twice
     assert table(dynamodb)["EVENT#stripe:evt_1"]["outcome"] == "applied"
     assert len(dead_letters(dead_letter_queue)) == 1
+    assert len(archived(archive_bucket)) == 1  # the poison batch had nothing to archive
