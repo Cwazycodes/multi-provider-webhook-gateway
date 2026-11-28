@@ -18,7 +18,7 @@ VALID_ENV = {
     "QUEUE_URL": "https://sqs.eu-west-2.amazonaws.com/000000000000/webhook-gateway-dev-events",
     "DEAD_LETTER_QUEUE_URL": "https://sqs.eu-west-2.amazonaws.com/000000000000/webhook-gateway-dev-dlq",
     "TABLE_NAME": "webhook-gateway-dev",
-    "ARCHIVE_BUCKET": "webhook-gateway-dev-archive",
+    "ARCHIVE_BUCKET": "webhook-gateway-dev-archive-000000000000",
 }
 
 

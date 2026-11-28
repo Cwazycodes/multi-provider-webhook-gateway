@@ -1,4 +1,4 @@
-"""The processor tests' shared table: made in moto exactly as template.yaml declares it."""
+"""The processor tests' shared AWS: the table, keyed as template.yaml keys it, and the archive."""
 
 from pathlib import Path
 from typing import Any
@@ -31,3 +31,13 @@ def dynamodb(aws: None, events_table: dict[str, Any]) -> DynamoDBClient:
         BillingMode=events_table["BillingMode"],
     )
     return client
+
+
+@pytest.fixture
+def archive_bucket(aws: None) -> str:
+    """moto's S3 with one empty bucket, webhook-gateway-test-archive. Returns its name."""
+    name = "webhook-gateway-test-archive"
+    boto3.client("s3").create_bucket(
+        Bucket=name, CreateBucketConfiguration={"LocationConstraint": "eu-west-2"}
+    )
+    return name

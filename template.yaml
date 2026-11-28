@@ -43,8 +43,7 @@ Globals:
         QUEUE_URL: !Ref EventsQueue
         DEAD_LETTER_QUEUE_URL: !Ref DeadLetterQueue
         TABLE_NAME: !Ref EventsTable
-        # The archive bucket arrives in WG-17, with this name.
-        ARCHIVE_BUCKET: !Sub webhook-gateway-${Stage}-archive-${AWS::AccountId}
+        ARCHIVE_BUCKET: !Ref ArchiveBucket
   HttpApi:
     PropagateTags: true
     Tags:
@@ -103,12 +102,16 @@ Resources:
       LoggingConfig:
         LogGroup: !Ref ProcessorLogGroup
       Policies:
-        # The claim, its takeover and completion, and the subject update. Nothing reads.
         - Version: "2012-10-17"
           Statement:
+            # The claim, its takeover and completion, and the subject update. Nothing reads.
             - Effect: Allow
               Action: [dynamodb:PutItem, dynamodb:UpdateItem]
               Resource: !GetAtt EventsTable.Arn
+            # New archive objects, under raw/ only: never a read, a list or a delete.
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${ArchiveBucket.Arn}/raw/*
         - SQSSendMessagePolicy:
             QueueName: !GetAtt DeadLetterQueue.QueueName
       Events:
@@ -131,7 +134,7 @@ Resources:
       Tags:
         - Key: project
           Value: webhook-gateway
-          
+
   EventsQueue:
     Type: AWS::SQS::Queue
     Properties:
@@ -176,6 +179,31 @@ Resources:
       Tags:
         - Key: project
           Value: webhook-gateway
-          
+  # Raw payloads exactly as received, for audits and replays (design note section 8).
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub webhook-gateway-${Stage}-archive-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # SSE-S3: S3 holds the keys, so there is no KMS key to pay for each month.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # No VersioningConfiguration: an expired object is gone, not kept as an old version.
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-30-days
+            Status: Enabled
+            ExpirationInDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: project
+          Value: webhook-gateway
 # No Outputs: `sam deploy` prints them, and the endpoint URL must stay out of CI logs
 # (design note section 10). Tools read it from the stack when they need it.

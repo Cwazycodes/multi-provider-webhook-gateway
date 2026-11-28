@@ -111,6 +111,21 @@ def blocks_public_access(bucket: Resource) -> bool:
     return all(block.get(flag) is True for flag in flags)
 
 
+def encrypted_by_s3(bucket: Resource) -> bool:
+    rules = bucket.properties.get("BucketEncryption", {}).get("ServerSideEncryptionConfiguration")
+    defaults = [rule.get("ServerSideEncryptionByDefault", {}) for rule in rules or []]
+    return [default.get("SSEAlgorithm") for default in defaults] == ["AES256"]
+
+
+def aborts_stalled_uploads(bucket: Resource) -> bool:
+    rules = bucket.properties.get("LifecycleConfiguration", {}).get("Rules", [])
+    return any(
+        r.get("Status") == "Enabled"
+        and r.get("AbortIncompleteMultipartUpload", {}).get("DaysAfterInitiation", 2) <= 1
+        for r in rules
+    )
+
+
 def tagged(resource: Resource) -> bool:
     tags = resource.properties.get("Tags", {})
     if isinstance(tags, list):  # plain CloudFormation: [{Key, Value}]; SAM: a map
@@ -211,6 +226,24 @@ RULES = [
         BUCKETS,
         blocks_public_access,
     ),
+    Rule(
+        "bucket-sse-s3",
+        "every bucket encrypts with SSE-S3, not a KMS key",
+        BUCKETS,
+        encrypted_by_s3,
+    ),
+    Rule(
+        "bucket-unversioned",
+        "no bucket keeps old versions: an expired object would stay, and be billed, as one",
+        BUCKETS,
+        lambda r: "VersioningConfiguration" not in r.properties,
+    ),
+    Rule(
+        "bucket-aborts-uploads",
+        "every bucket aborts incomplete multipart uploads within a day",
+        BUCKETS,
+        aborts_stalled_uploads,
+    ),
     # make destroy leaves nothing behind (design note section 13)
     Rule(
         "deleted-with-stack",
@@ -294,6 +327,20 @@ PUBLIC_BLOCK = dict.fromkeys(
     ["BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets"], True
 )
 
+
+def encryption(algorithm: str) -> dict[str, Any]:
+    by_default = {"ServerSideEncryptionByDefault": {"SSEAlgorithm": algorithm}}
+    return {"BucketEncryption": {"ServerSideEncryptionConfiguration": [by_default]}}
+
+
+def lifecycle(rule: Mapping[str, Any]) -> dict[str, Any]:
+    return {"LifecycleConfiguration": {"Rules": [dict(rule)]}}
+
+
+def aborting_after(days: int) -> dict[str, Any]:
+    return BUCKET_RULE | {"AbortIncompleteMultipartUpload": {"DaysAfterInitiation": days}}
+
+
 BREAKS = [
     pytest.param("arm64", one(SAM_FUNCTION, {"Architectures": ["x86_64"]}), id="arm64-x86"),
     pytest.param("arm64", one("AWS::Lambda::Function", {}), id="arm64-lambda-default"),
@@ -375,6 +422,28 @@ BREAKS = [
         ),
         id="bucket-three-of-four",
     ),
+    pytest.param("bucket-sse-s3", one("AWS::S3::Bucket", {}), id="bucket-encryption-unstated"),
+    pytest.param("bucket-sse-s3", one("AWS::S3::Bucket", encryption("aws:kms")), id="bucket-kms"),
+    pytest.param(
+        "bucket-unversioned",
+        one("AWS::S3::Bucket", {"VersioningConfiguration": {"Status": "Enabled"}}),
+        id="bucket-versioned",
+    ),
+    pytest.param(
+        "bucket-aborts-uploads",
+        one("AWS::S3::Bucket", lifecycle(BUCKET_RULE)),
+        id="bucket-uploads-kept",
+    ),
+    pytest.param(
+        "bucket-aborts-uploads",
+        one("AWS::S3::Bucket", lifecycle(aborting_after(7))),
+        id="bucket-uploads-kept-7-days",
+    ),
+    pytest.param(
+        "bucket-aborts-uploads",
+        one("AWS::S3::Bucket", lifecycle(aborting_after(1) | {"Status": "Disabled"})),
+        id="bucket-abort-rule-disabled",
+    ),
     pytest.param("tagged", one("AWS::SQS::Queue", {}), id="queue-untagged"),
     pytest.param(
         "tagged",
@@ -409,6 +478,12 @@ KEEPS = [
         "bucket-not-public",
         one("AWS::S3::Bucket", {"PublicAccessBlockConfiguration": PUBLIC_BLOCK}),
         id="bucket-private",
+    ),
+    pytest.param("bucket-sse-s3", one("AWS::S3::Bucket", encryption("AES256")), id="bucket-sse-s3"),
+    pytest.param(
+        "bucket-aborts-uploads",
+        one("AWS::S3::Bucket", lifecycle(aborting_after(1))),
+        id="bucket-aborts-after-1-day",
     ),
 ]
 
