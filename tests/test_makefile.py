@@ -24,6 +24,8 @@ REQUIRED_TARGETS = {
     "generate",
     "validate",
     "build",
+    "dlq-inspect",
+    "replay",
 }
 
 # A parent make (`make test` runs pytest) exports these, and a shell may export
@@ -135,6 +137,36 @@ def test_aws_targets_run_with_explicit_stage_and_profile(probes: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert "would reach AWS: dev as webhook-dev" in result.stdout
+
+
+@pytest.mark.parametrize("target", ["dlq-inspect", "replay"])
+def test_the_dlq_targets_talk_to_aws_so_refuse_without_a_stage_and_profile(target: str) -> None:
+    result = run_make(target)
+
+    assert result.returncode != 0
+    assert f"make {target} talks to AWS: pass STAGE explicitly" in result.stderr
+
+
+# What the DLQ targets run, for STAGE=dev AWS_PROFILE=webhook-dev.
+REPLAY_CLI = (
+    "AWS_PROFILE=webhook-dev AWS_DEFAULT_REGION=eu-west-2 "
+    "poetry run python -m webhook_gateway.replay.cli"
+)
+
+
+def test_dlq_inspect_reads_the_stages_dlq_in_our_region_with_the_profile_given() -> None:
+    dry_run = run_make("--dry-run", "dlq-inspect", "STAGE=dev", "AWS_PROFILE=webhook-dev")
+
+    assert dry_run.returncode == 0, dry_run.stderr
+    assert dry_run.stdout == f"{REPLAY_CLI} inspect --stage dev\n"
+
+
+def test_replay_passes_replay_args_on_to_the_tool() -> None:
+    args = ["STAGE=dev", "AWS_PROFILE=webhook-dev", "REPLAY_ARGS=--provider stripe --apply"]
+    dry_run = run_make("--dry-run", "replay", *args)
+
+    assert dry_run.returncode == 0, dry_run.stderr
+    assert dry_run.stdout == f"{REPLAY_CLI} replay --stage dev --provider stripe --apply\n"
 
 
 def test_test_target_writes_the_coverage_xml_ci_uploads() -> None:

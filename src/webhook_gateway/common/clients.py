@@ -20,6 +20,12 @@ RETRIES = Config(
     retries={"mode": "standard", "total_max_attempts": 3},
 )
 
+# A long poll holds back its answer until a message arrives or POLL_SECONDS pass, so a
+# client that polls must read for longer than that (AWS's ReceiveMessage docs). Only the
+# replay tool polls: Lambda's event source does it for the processor.
+POLL_SECONDS = 1
+POLLING = RETRIES.merge(Config(read_timeout=POLL_SECONDS + 1))
+
 
 def make_sqs_client() -> SQSClient:
     return boto3.client("sqs", config=RETRIES)
@@ -31,3 +37,8 @@ def make_dynamodb_client() -> DynamoDBClient:
 
 def make_s3_client() -> S3Client:
     return boto3.client("s3", config=RETRIES)
+
+
+def make_sqs_poller() -> SQSClient:
+    """An SQS client that long-polls: see POLLING."""
+    return boto3.client("sqs", config=POLLING)

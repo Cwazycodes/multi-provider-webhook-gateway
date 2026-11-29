@@ -18,6 +18,9 @@ PYTEST_ARGS ?=
 # Arguments for make generate, e.g. GENERATE_ARGS="--provider stripe --count 5".
 GENERATE_ARGS ?=
 
+# Arguments for make replay, e.g. REPLAY_ARGS="--provider stripe --apply".
+REPLAY_ARGS ?=
+
 # Extra arguments for sam build, e.g. make build SAM_BUILD_ARGS=--use-container.
 SAM_BUILD_ARGS ?=
 # Design note section 13: one region for everything.
@@ -102,3 +105,15 @@ validate:
 build:
 	poetry export --only main --format requirements.txt --output src/requirements.txt
 	sam build $(SAM_BUILD_ARGS)
+
+.PHONY: dlq-inspect
+## Count a stage's DLQ by provider, error type and age; shows no payload (STAGE, AWS_PROFILE).
+dlq-inspect:
+	$(require-aws)
+	@AWS_PROFILE=$(AWS_PROFILE) AWS_DEFAULT_REGION=$(REGION) $(RUN) python -m webhook_gateway.replay.cli inspect --stage $(STAGE)
+
+.PHONY: replay
+## Send DLQ messages back to the queue; a dry run unless REPLAY_ARGS has --apply (STAGE, AWS_PROFILE).
+replay:
+	$(require-aws)
+	@AWS_PROFILE=$(AWS_PROFILE) AWS_DEFAULT_REGION=$(REGION) $(RUN) python -m webhook_gateway.replay.cli replay --stage $(STAGE) $(REPLAY_ARGS)

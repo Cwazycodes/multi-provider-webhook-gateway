@@ -154,9 +154,13 @@ Every access is by key, so nothing ever scans the table.
 | Batch size and batching window | 10, 0 s | the load test measures 1–2 s windows |
 | Queue visibility timeout | 180 s | at least six times the processor timeout, plus the batching window |
 | Claim lock | 60 s | longer than the processor timeout, shorter than the visibility timeout |
-| boto3 retries | standard mode, 3 attempts, 0.5 s to connect and 1 s to answer | no hand-written sleep loops; a stalled call gives up inside ingest's 5 s |
+| `maxReceiveCount` | 5 | a message that keeps failing reaches the DLQ after about 15 minutes |
+| DLQ retention | 14 days | time to notice, fix and replay |
+| boto3 retries | standard mode, 3 attempts, 0.5 s to connect and 1 s to answer (2 s for the replay tool's long polls) | no hand-written sleep loops; a stalled call gives up inside ingest's 5 s |
+| Ingest concurrency | reserved, 10 | caps spend; raised with the throttle for the load test |
 | Processor concurrency | `MaximumConcurrency` 5 on the event source, reserved 5, from one parameter that allows 2–5 | caps spend without throttling the SQS pollers |
 | API throttling | 20 requests/s, burst 40 | raised only for the load test |
+| Replay | 10 messages a second, at most 50; 100 a run, at most 1,000 | a replay never crowds out live events |
 
 [`docs/reliability.md`](reliability.md) explains each of these, shows where each kind of failure goes, and lists the tests that keep them in place.
  
@@ -230,6 +234,7 @@ DynamoDB writes and CloudWatch Logs ingestion should be the biggest load-test co
 | Secret storage | SSM Parameter Store | Secrets Manager | free standard tier |
 | Infrastructure as code | AWS SAM | Terraform | native Lambda tooling (`sam build`, `sam local`); |
 | Ordering | newest-wins per subject | SQS FIFO queue | FIFO limits throughput and can't fix events the provider itself sent out of order |
+| DLQ replay | our own tool, `make replay` | SQS's DLQ redrive | filters, a dry run by default and an audit line per message ([ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md)) |
  
 ## 16. Open questions
  
