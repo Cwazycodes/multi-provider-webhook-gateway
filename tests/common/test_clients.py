@@ -1,4 +1,4 @@
-"""Every AWS client is made in clients.py and retries the same way (WG-16 to WG-18).
+"""Every AWS client is made in clients.py and retries the same way (WG-16 to WG-19).
 
 docs/reliability.md explains the policy, and why boto3 and SQS do all the waiting.
 """
@@ -19,6 +19,13 @@ MAKERS = [
     for name, function in inspect.getmembers(clients, inspect.isfunction)
     if name.startswith("make_")
 ]
+
+# How long each client waits for an answer: 1 s, except the poller, which waits out its
+# long poll first.
+READ_TIMEOUTS = {"make_sqs_poller": clients.POLL_SECONDS + 1}
+# Command-line tools run on a laptop, not in a function, so they may wait: the replay
+# tool paces its sends. Everything else is code a function can run.
+TOOLS = {"replay", "synthetic"}
 
 
 def modules() -> dict[str, ast.Module]:
@@ -48,7 +55,8 @@ def test_each_client_retries_in_standard_mode_and_gives_up_on_a_slow_attempt(
     # Config(retries={"max_attempts": 3}) would mean three *retries*: four attempts.
     assert config.retries == {"mode": "standard", "total_max_attempts": 3}
     # botocore's defaults are 60 s each: longer than either function is allowed to run.
-    assert (config.connect_timeout, config.read_timeout) == (0.5, 1)
+    assert config.connect_timeout == 0.5
+    assert config.read_timeout == READ_TIMEOUTS.get(make_client.__name__, 1)
 
 
 def test_only_clients_py_imports_boto3_so_every_client_has_the_policy() -> None:
@@ -57,10 +65,11 @@ def test_only_clients_py_imports_boto3_so_every_client_has_the_policy() -> None:
     assert importers == ["common/clients.py"]
 
 
-def test_nothing_sleeps_boto3_waits_between_attempts_and_sqs_between_receives() -> None:
+def test_no_function_sleeps_boto3_waits_between_attempts_and_sqs_between_receives() -> None:
     sleeps = [
         f"{path}:{node.lineno}"
         for path, module in modules().items()
+        if path.partition("/")[0] not in TOOLS
         for node in ast.walk(module)
         if isinstance(node, ast.Call) and ast.unparse(node.func).rpartition(".")[2] == "sleep"
     ]

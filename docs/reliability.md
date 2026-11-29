@@ -13,6 +13,8 @@ Retry settings decide whether a blip heals itself or floods the dead-letter queu
 | A message that can never succeed: not a queue message, or an error marked permanent | nothing | at once: the processor parks it in the DLQ with `error_type` and `error_reason` |
 | Two copies of one event at once: the second finds the first's claim | SQS, after 180 s | by then the first has completed the event, so the second is skipped as a duplicate |
 
+From the DLQ, `make dlq-inspect` counts what's there and `make replay` sends chosen messages back. [ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md) explains why that tool, and not SQS's own redrive.
+
 ## The settings
 
 | Setting | Value | Why |
@@ -57,11 +59,11 @@ Every client comes from `common/clients.py`, with one `Config`:
 
 - **Standard retry mode.** It retries throttling, 5xx responses and timeouts, with exponential backoff and jitter. A retry quota stops it retrying while most calls are failing.
 - **3 attempts in all** (`total_max_attempts`; `max_attempts` would count only the retries).
-- **0.5 s to connect and 1 s to answer.** AWS answers in-region in milliseconds, so an attempt that takes longer has stalled. botocore's defaults, 60 s each, would outlast both functions.
+- **0.5 s to connect and 1 s to answer.** AWS answers in-region in milliseconds, so an attempt that takes longer has stalled. botocore's defaults, 60 s each, would outlast both functions.  The replay tool's client reads for 2 s: each of its long polls waits up to 1 s for a message, and AWS says the read timeout must outlast that.
 
 A call that never answers therefore gives up after 3 × 1.5 s, plus at most 0.15 s of backoff: 4.65 s, inside ingest's 5 s timeout. Ingest then answers 503 and the provider retries later. In the processor, the message goes back to SQS.
 
-Nothing in `src/` sleeps. boto3 waits between attempts, and the visibility timeout between receives. A sleep loop on top of them would spend Lambda time and multiply the attempts boto3 already makes.
+No function sleeps. boto3 waits between attempts, and the visibility timeout between receives. A sleep loop on top of them would spend Lambda time and multiply the attempts boto3 already makes. Only the replay tool, which runs on a laptop, waits on purpose: `--rate` paces its sends.
 
 ## What checks this
 
@@ -70,5 +72,5 @@ Nothing in `src/` sleeps. boto3 waits between attempts, and the visibility timeo
 | Every queue a function reads hides a message for 6 × the function's timeout plus its batching window, and sends it to a DLQ after at least 5 receives | `queue-outlasts-readers` and `queue-redrives` in `tests/infra/test_guardrails.py` |
 | Every SQS event source is capped at 5 at most, whatever a deploy passes, and reserved concurrency covers the caps | `queue-concurrency-cap` and `reserved-covers-queues`, same file |
 | The values themselves: 180 s, 5 receives, 15 minutes, 0 s, 5 and 5, a lock between 30 s and 180 s, and the 4.65 s call | `tests/infra/test_template.py` |
-| Every client: standard mode, 3 attempts, 0.5 s and 1 s. Only `clients.py` imports boto3, and nothing sleeps | `tests/common/test_clients.py` |
+| Every client: standard mode, 3 attempts, 0.5 s and 1 s (2 s to read for the poller). Only `clients.py` imports boto3, and no function sleeps | `tests/common/test_clients.py` |
 | Only failed messages go back, a failed archive sends back the whole batch, and permanent errors are parked at once | `tests/processor/test_handler.py` |

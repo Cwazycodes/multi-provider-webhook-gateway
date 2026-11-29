@@ -12,6 +12,7 @@ from cfnlint.decode import decode_str
 from webhook_gateway.common.clients import RETRIES
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.processor.idempotency import LOCK
+from webhook_gateway.replay.cli import queue_name
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "template.yaml"
@@ -237,6 +238,11 @@ def test_the_processor_may_write_the_table_the_archive_and_the_dlq_and_nothing_e
         },
         {"SQSSendMessagePolicy": {"QueueName": {"Fn::GetAtt": ["DeadLetterQueue", "QueueName"]}}},
     ]
+
+
+def test_the_replay_tool_finds_each_queue_by_the_name_the_template_gives_it() -> None:
+    for resource, queue in [("EventsQueue", "events"), ("DeadLetterQueue", "dlq")]:
+        assert properties(resource)["QueueName"] == {"Fn::Sub": queue_name("${Stage}", queue)}
 
 
 def test_each_log_group_is_named_after_its_function() -> None:
