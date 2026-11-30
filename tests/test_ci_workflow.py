@@ -65,6 +65,7 @@ def test_required_check_runs_the_make_targets_in_order() -> None:
         "make install",
         "make scan-secrets",
         "make check",
+        "make demo-local",
         "make validate",
         "make build",
     ]

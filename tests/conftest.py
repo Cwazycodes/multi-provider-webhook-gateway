@@ -8,8 +8,9 @@ from typing import Any
 import boto3
 import pytest
 from cfnlint.decode import decode_str
-from moto import mock_aws
 from mypy_boto3_dynamodb import DynamoDBClient
+
+from webhook_gateway.local.aws import offline
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "template.yaml"
 
@@ -25,14 +26,9 @@ def signing_secret() -> str:
 
 
 @pytest.fixture
-def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def aws() -> Iterator[None]:
     """moto's in-memory AWS, with fake credentials, so no test can reach a real account."""
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
-    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-2")
-    with mock_aws():
+    with offline():
         yield
 
 

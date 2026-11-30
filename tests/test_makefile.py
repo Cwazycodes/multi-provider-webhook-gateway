@@ -26,6 +26,7 @@ REQUIRED_TARGETS = {
     "build",
     "dlq-inspect",
     "replay",
+    "demo-local",
 }
 
 # A parent make (`make test` runs pytest) exports these, and a shell may export
@@ -167,6 +168,13 @@ def test_replay_passes_replay_args_on_to_the_tool() -> None:
 
     assert dry_run.returncode == 0, dry_run.stderr
     assert dry_run.stdout == f"{REPLAY_CLI} replay --stage dev --provider stripe --apply\n"
+
+
+def test_demo_local_runs_the_whole_gateway_offline_with_no_stage_or_profile() -> None:
+    dry_run = run_make("--dry-run", "demo-local", "DEMO_ARGS=--count 600")
+
+    assert dry_run.returncode == 0, dry_run.stderr
+    assert dry_run.stdout == "poetry run python -m webhook_gateway.local.demo --count 600\n"
 
 
 def test_test_target_writes_the_coverage_xml_ci_uploads() -> None:

@@ -20,6 +20,7 @@ ships Make 3.81, which the Makefile refuses: run `brew install make` and put
 make install   # once, after cloning
 make hooks     # once, after cloning: checks and secret-scans every commit
 make check     # lint, typecheck and test
+make demo-local  # the whole gateway on generated webhooks, in moto: no AWS account needed
 make help      # every other command
 ```
 

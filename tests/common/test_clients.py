@@ -1,4 +1,4 @@
-"""Every AWS client is made in clients.py and retries the same way (WG-16 to WG-19).
+"""Every AWS client is made in clients.py and retries the same way (WG-16 to WG-20).
 
 docs/reliability.md explains the policy, and why boto3 and SQS do all the waiting.
 """
@@ -23,9 +23,13 @@ MAKERS = [
 # How long each client waits for an answer: 1 s, except the poller, which waits out its
 # long poll first.
 READ_TIMEOUTS = {"make_sqs_poller": clients.POLL_SECONDS + 1}
-# Command-line tools run on a laptop, not in a function, so they may wait: the replay
-# tool paces its sends. Everything else is code a function can run.
-TOOLS = {"replay", "synthetic"}
+
+# Command-line tools run on a laptop, not in a function, so they may wait (the replay
+# tool paces its sends) and use the dev dependencies. Everything else is code a function
+# can run.
+TOOLS = {"local", "replay", "synthetic"}
+# Packages that only the dev dependencies bring: Lambda's bundle doesn't have them.
+DEV_ONLY = {"cfnlint", "moto"}
 
 
 def modules() -> dict[str, ast.Module]:
@@ -63,6 +67,13 @@ def test_only_clients_py_imports_boto3_so_every_client_has_the_policy() -> None:
     importers = [path for path, module in modules().items() if "boto3" in imports(module)]
 
     assert importers == ["common/clients.py"]
+
+
+def test_only_tools_import_the_dev_dependencies_which_lambda_doesnt_have() -> None:
+    importers = {path for path, module in modules().items() if DEV_ONLY & imports(module)}
+
+    assert importers  # the local gateway does
+    assert {path.partition("/")[0] for path in importers} <= TOOLS
 
 
 def test_no_function_sleeps_boto3_waits_between_attempts_and_sqs_between_receives() -> None:
