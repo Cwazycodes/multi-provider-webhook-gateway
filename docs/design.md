@@ -217,7 +217,7 @@ DynamoDB writes and CloudWatch Logs ingestion should be the biggest load-test co
 | Unit | verifiers, normalisers, the claim logic and the envelope behave correctly | pytest, Hypothesis, known-answer vectors computed with openssl |
 | Handler | every row of the response table works; partial batch responses return only the failed IDs | pytest, moto, HTTP API v2 event fixtures |
 | Infrastructure | every cost guardrail is present | pytest over `template.yaml`, cfn-lint, `sam validate --lint` |
-| End to end, local | a signed request reaches DynamoDB and S3 in one run | pytest, moto |
+| End to end, local | a signed request reaches DynamoDB and S3 in one run; `make demo-local` runs a few hundred, faults and all | pytest, moto |
 | Failure drills | duplicates, poison messages, throttling, crashes and out-of-order delivery are all handled | pytest, botocore Stubber |
 | Smoke, AWS | the deployed stack works | `make smoke` |
 | Load, AWS, capped | latency percentiles and the cost per 100k events | async httpx client |

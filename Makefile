@@ -21,6 +21,9 @@ GENERATE_ARGS ?=
 # Arguments for make replay, e.g. REPLAY_ARGS="--provider stripe --apply".
 REPLAY_ARGS ?=
 
+# Arguments for make demo-local, e.g. DEMO_ARGS="--count 600 --seed 7 --outage 0.1".
+DEMO_ARGS ?=
+
 # Extra arguments for sam build, e.g. make build SAM_BUILD_ARGS=--use-container.
 SAM_BUILD_ARGS ?=
 # Design note section 13: one region for everything.
@@ -43,6 +46,7 @@ help:
 			if (description != "") printf "  make %-14s %s\n", target[1], description; \
 			description = "" \
 		}' $(MAKEFILE_LIST)
+
 .PHONY: install
 ## Install exactly what poetry.lock lists, plus the project itself.
 install:
@@ -94,6 +98,11 @@ schema:
 ## Print signed synthetic webhooks as JSON Lines; needs SIGNING_SECRET (GENERATE_ARGS="--provider stripe").
 generate:
 	@$(RUN) python -m webhook_gateway.synthetic.cli $(GENERATE_ARGS)
+
+.PHONY: demo-local
+## Run a few hundred generated webhooks through the whole gateway in moto: no AWS account needed.
+demo-local:
+	@$(RUN) python -m webhook_gateway.local.demo $(DEMO_ARGS)
 
 .PHONY: validate
 ## Check template.yaml with SAM's translator and cfn-lint; needs no AWS account.
