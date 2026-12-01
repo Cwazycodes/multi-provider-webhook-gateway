@@ -162,7 +162,7 @@ Every access is by key, so nothing ever scans the table.
 | API throttling | 20 requests/s, burst 40 | raised only for the load test |
 | Replay | 10 messages a second, at most 50; 100 a run, at most 1,000 | a replay never crowds out live events |
 
-[`docs/reliability.md`](reliability.md) explains each of these, shows where each kind of failure goes, and lists the tests that keep them in place.
+[`docs/reliability.md`](reliability.md) explains each of these, shows where each kind of failure goes, lists the tests that keep them in place, and records the failure drills.
  
 ## 10. Security
  
@@ -218,7 +218,7 @@ DynamoDB writes and CloudWatch Logs ingestion should be the biggest load-test co
 | Handler | every row of the response table works; partial batch responses return only the failed IDs | pytest, moto, HTTP API v2 event fixtures |
 | Infrastructure | every cost guardrail is present | pytest over `template.yaml`, cfn-lint, `sam validate --lint` |
 | End to end, local | a signed request reaches DynamoDB and S3 in one run; `make demo-local` runs a few hundred, faults and all | pytest, moto |
-| Failure drills | duplicates, poison messages, throttling, crashes and out-of-order delivery are all handled | pytest, botocore Stubber |
+| Failure drills | duplicates, a poison message, throttling, an SQS outage, a crash and out-of-order delivery are all handled; `make drills` runs them, and `docs/reliability.md` records the results | pytest, moto, botocore event hooks |
 | Smoke, AWS | the deployed stack works | `make smoke` |
 | Load, AWS, capped | latency percentiles and the cost per 100k events | async httpx client |
  
@@ -235,6 +235,7 @@ DynamoDB writes and CloudWatch Logs ingestion should be the biggest load-test co
 | Infrastructure as code | AWS SAM | Terraform | native Lambda tooling (`sam build`, `sam local`); |
 | Ordering | newest-wins per subject | SQS FIFO queue | FIFO limits throughput and can't fix events the provider itself sent out of order |
 | DLQ replay | our own tool, `make replay` | SQS's DLQ redrive | filters, a dry run by default and an audit line per message ([ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md)) |
+| Fault injection in the drills | botocore event hooks on the gateway's clients | botocore's Stubber | a hook fails only the calls chosen and lets the rest reach moto; a Stubber must answer every call |
  
 ## 16. Open questions
  

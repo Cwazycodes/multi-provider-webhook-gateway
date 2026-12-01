@@ -41,6 +41,13 @@ TABLE = f"webhook-gateway-{STAGE}"
 BUCKET = f"webhook-gateway-{STAGE}-archive-000000000000"  # .env.example's placeholder account
 
 
+class Killed(BaseException):
+    """Lambda ending an invocation part-way, as a timeout or running out of memory does.
+
+    A BaseException, so no `except Exception` in the processor can catch it.
+    """
+
+
 class Clock:
     """The one clock ingest and the processor share. Only the run moves it."""
 
@@ -166,8 +173,12 @@ class LocalGateway:
         received, handed_back = 0, []
         while messages := self._receive():
             received += len(messages)
-            response = self.processor.handle({"Records": [lambda_record(m) for m in messages]})
-            retry = {failure["itemIdentifier"] for failure in response["batchItemFailures"]}
+            try:
+                response = self.processor.handle({"Records": [lambda_record(m) for m in messages]})
+            except Killed:  # no response at all, so SQS delivers the whole batch again
+                retry = {message["MessageId"] for message in messages}
+            else:
+                retry = {failure["itemIdentifier"] for failure in response["batchItemFailures"]}
             for message in messages:
                 if message["MessageId"] in retry:
                     handed_back.append(message["ReceiptHandle"])
