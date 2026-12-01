@@ -44,6 +44,7 @@ jobs:
       - run: make scan-secrets
       - run: make check
       - run: make demo-local
+      - run: make drills
       - run: make validate
       - run: make build
 

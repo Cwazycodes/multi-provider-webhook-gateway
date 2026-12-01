@@ -104,6 +104,11 @@ generate:
 demo-local:
 	@$(RUN) python -m webhook_gateway.local.demo $(DEMO_ARGS)
 
+.PHONY: drills
+## Run the failure drills in moto; each must do what docs/reliability.md records.
+drills:
+	@$(RUN) python -m webhook_gateway.local.drills
+
 .PHONY: validate
 ## Check template.yaml with SAM's translator and cfn-lint; needs no AWS account.
 validate:

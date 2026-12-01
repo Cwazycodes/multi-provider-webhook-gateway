@@ -4,6 +4,7 @@ DynamoDB and the S3 archive (WG-20)."""
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import Any
 
 import boto3
@@ -12,7 +13,7 @@ from botocore.exceptions import ClientError
 
 from webhook_gateway.common.envelope import Provider
 from webhook_gateway.common.message import QueueMessage
-from webhook_gateway.local.gateway import BUCKET, TABLE, Clock, LocalGateway
+from webhook_gateway.local.gateway import BUCKET, TABLE, Clock, Killed, LocalGateway
 from webhook_gateway.synthetic.generator import Delivery, generate
 
 START = datetime(2026, 11, 17, 10, 0, tzinfo=UTC)
@@ -156,3 +157,23 @@ def test_a_message_that_keeps_failing_is_moved_to_the_dlq_after_5_receives(
     assert gateway.clock.now - paid.sent_at == 5 * timedelta(seconds=180)  # 15 minutes
     moved = boto3.client("sqs").receive_message(QueueUrl=gateway.dlq_url)["Messages"]
     assert QueueMessage.model_validate_json(moved[0]["Body"]).body() == paid.body.encode()
+
+
+def test_a_killed_invocation_hands_back_its_whole_batch_even_what_it_finished(
+    gateway: LocalGateway, secret: str
+) -> None:
+    claims = count(1)
+
+    def kill_at_the_second_claim(**_: Any) -> None:
+        if next(claims) == 2:
+            raise Killed("timed out")
+
+    gateway.processor.records.dynamodb.meta.events.register(
+        "before-parameter-build.dynamodb.PutItem", kill_at_the_second_claim
+    )
+    for sent in generate(Provider.STRIPE, secret, count=3, seed=1, start=START):
+        gateway.send(sent)
+
+    assert gateway.drain() == 2  # the whole batch again, once its visibility timeout passed
+    processed = [line["claim"] for line in logged(gateway) if line["message"] == "processed"]
+    assert processed == ["claimed", "duplicate", "claimed", "claimed"]  # the first was done

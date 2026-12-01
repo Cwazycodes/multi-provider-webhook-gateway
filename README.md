@@ -21,6 +21,7 @@ make install   # once, after cloning
 make hooks     # once, after cloning: checks and secret-scans every commit
 make check     # lint, typecheck and test
 make demo-local  # the whole gateway on generated webhooks, in moto: no AWS account needed
+make drills      # the failure drills, in moto: docs/reliability.md records what each does
 make help      # every other command
 ```
 
