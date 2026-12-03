@@ -26,6 +26,13 @@ Parameters:
     Default: 5
     MinValue: 2  # the least an SQS event source's MaximumConcurrency accepts
     MaxValue: 5  # the cost cap: CloudFormation refuses a deploy that passes more
+  # Where alarms are emailed. A deploy passes it from .env (ALARM_EMAIL), so the public repo
+  # never holds an address: no default here, and none in samconfig.toml (section 10).
+  AlarmEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    ConstraintDescription: must be an email address
 
 Globals:
   Function:
@@ -210,5 +217,217 @@ Resources:
       Tags:
         - Key: project
           Value: webhook-gateway
+
+  # Observability (design note section 11). Every alarm watches a metric AWS publishes for
+  # free, at standard resolution, and emails this topic: 6 of the free tier's 10 alarms.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub webhook-gateway-${Stage}-alarms
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email  # free for the first 1,000 a month; SMS is billed per message
+      Endpoint: !Ref AlarmEmail
+
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-dlq-not-empty
+      AlarmDescription: A message is in the DLQ. make dlq-inspect counts them; make replay sends them back.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-processor-errors
+      AlarmDescription: The processor raised, failing a whole batch, or timed out.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  Ingest5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-ingest-5xx
+      AlarmDescription: The API answered a provider with a 5xx, such as a 503 when SQS was unavailable.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref WebhookApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  IngestThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-ingest-throttles
+      AlarmDescription: Ingest hit its reserved concurrency, so requests were refused.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IngestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  ProcessorThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-processor-throttles
+      AlarmDescription: The processor was throttled, so a batch went back to SQS having used a receive.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  OldestMessageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub webhook-gateway-${Stage}-oldest-message
+      AlarmDescription: A message has waited longer than its 5 receives could take, so the processor is behind.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventsQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900  # maxReceiveCount x VisibilityTimeout: 5 x 180 s
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Tags:
+        - Key: project
+          Value: webhook-gateway
+
+  # One of the free tier's 3 dashboards, with 12 of its 50 metrics.
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub webhook-gateway-${Stage}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Requests", "region": "${AWS::Region}", "period": 300, "stat": "Sum",
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiId", "${WebhookApi}", {"label": "requests"}],
+                  ["WebhookGateway/${Stage}", "Accepted", "service", "ingest", {"label": "accepted"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Error rates", "region": "${AWS::Region}", "period": 300, "stat": "Sum",
+                "yAxis": {"left": {"label": "%", "min": 0}},
+                "metrics": [
+                  [{"expression": "100 * m4xx / requests", "label": "4xx", "id": "rate4xx"}],
+                  [{"expression": "100 * m5xx / requests", "label": "5xx", "id": "rate5xx"}],
+                  [{"expression": "100 * errors / invocations", "label": "processor errors", "id": "rateerrors"}],
+                  ["AWS/ApiGateway", "Count", "ApiId", "${WebhookApi}", {"id": "requests", "visible": false}],
+                  ["AWS/ApiGateway", "4xx", "ApiId", "${WebhookApi}", {"id": "m4xx", "visible": false}],
+                  ["AWS/ApiGateway", "5xx", "ApiId", "${WebhookApi}", {"id": "m5xx", "visible": false}],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${ProcessorFunction}", {"id": "errors", "visible": false}],
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${ProcessorFunction}", {"id": "invocations", "visible": false}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "p95 duration", "region": "${AWS::Region}", "period": 300, "stat": "p95",
+                "yAxis": {"left": {"label": "ms", "min": 0}},
+                "metrics": [
+                  ["AWS/Lambda", "Duration", "FunctionName", "${IngestFunction}", {"label": "ingest"}],
+                  ["AWS/Lambda", "Duration", "FunctionName", "${ProcessorFunction}", {"label": "processor"}],
+                  ["WebhookGateway/${Stage}", "EndToEndLatency", "service", "processor", {"label": "end to end"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 8, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "Queue depth", "region": "${AWS::Region}", "period": 300, "stat": "Maximum",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${EventsQueue.QueueName}", {"label": "waiting"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 16, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "DLQ depth", "region": "${AWS::Region}", "period": 300, "stat": "Maximum",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DeadLetterQueue.QueueName}", {"label": "parked"}]
+                ]
+              }
+            }
+          ]
+        }
+
 # No Outputs: `sam deploy` prints them, and the endpoint URL must stay out of CI logs
 # (design note section 10). Tools read it from the stack when they need it.

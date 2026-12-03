@@ -22,6 +22,7 @@ from webhook_gateway.common.errors import (
 )
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.common.metrics import Metrics, Name, Service
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.ingest.secrets import CachedSecrets, SecretSource
 from webhook_gateway.providers.normalising import Receipt
@@ -42,6 +43,7 @@ class Ingest:
     sqs: SQSClient
     secrets: SecretSource
     logger: Logger
+    metrics: Metrics
     clock: Callable[[], datetime] = utc_now
 
     def handle(self, event: Mapping[str, Any]) -> dict[str, Any]:
@@ -55,6 +57,8 @@ class Ingest:
                 envelope = self._accept(event, slug, receipt)
             except Exception as error:  # every failure becomes a response: see _reject
                 return self._reject(error)
+            self.metrics.record(Name.ACCEPTED)
+            self.metrics.flush()
             event_id = str(envelope.event_id)
             self.logger.info(
                 "accepted", extra={"event_id": event_id, "event_type": envelope.event_type}
@@ -103,6 +107,7 @@ class Ingest:
             self.logger.info(
                 "rejected", extra={"reason": response.body["error"], "detail": str(error)}
             )
+            self.metrics.record(Name.REJECTED, reason=response.body["error"])
         return _response(response.status, response.body)
 
 
@@ -121,4 +126,5 @@ def create_ingest(settings: Settings, secrets: SecretSource) -> Ingest:
         sqs=make_sqs_client(),
         secrets=CachedSecrets(secrets),
         logger=make_logger("ingest", settings.stage),
+        metrics=Metrics(settings.stage, Service.INGEST),
     )

@@ -177,3 +177,28 @@ def test_a_killed_invocation_hands_back_its_whole_batch_even_what_it_finished(
     assert gateway.drain() == 2  # the whole batch again, once its visibility timeout passed
     processed = [line["claim"] for line in logged(gateway) if line["message"] == "processed"]
     assert processed == ["claimed", "duplicate", "claimed", "claimed"]  # the first was done
+
+
+def test_the_metrics_both_functions_publish_count_what_happened(
+    gateway: LocalGateway, secret: str
+) -> None:
+    paid = delivery(Provider.STRIPE, secret)
+    gateway.send(paid)
+    gateway.send(paid)  # the provider again
+    gateway.send(delivery(Provider.STRIPE, "not-the-secret"))
+    gateway.drain()
+
+    totals: dict[tuple[str, ...], float] = {}
+    for line in map(json.loads, gateway.metrics.getvalue().splitlines()):
+        (directive,) = line["_aws"]["CloudWatchMetrics"]
+        (dimensions,) = directive["Dimensions"]
+        labels = tuple(line[name] for name in dimensions)
+        for metric in directive["Metrics"]:
+            key = (metric["Name"], *labels)
+            totals[key] = totals.get(key, 0) + sum(line[metric["Name"]])
+    assert totals == {
+        ("Accepted", "ingest"): 2,
+        ("Rejected", "unauthorized", "ingest"): 1,
+        ("Duplicates", "processor"): 1,
+        ("EndToEndLatency", "processor"): 0,  # in moto, processed the moment it was received
+    }

@@ -5,6 +5,7 @@ from http import HTTPStatus
 import pytest
 
 from webhook_gateway.common.errors import (
+    REJECTIONS,
     BodyTooLarge,
     Disposition,
     ErrorResponse,
@@ -39,6 +40,16 @@ def test_ingest_errors_map_to_the_response_table(
     error: Exception, status: HTTPStatus, body: dict[str, str]
 ) -> None:
     assert error_response(error) == ErrorResponse(status, body)
+
+
+def test_the_rejections_are_the_errors_of_every_4xx_and_of_no_5xx() -> None:
+    assert sorted(REJECTIONS) == [
+        "malformed_json",
+        "schema_invalid",
+        "too_large",
+        "unauthorized",
+        "unknown_provider",
+    ]
 
 
 @pytest.mark.parametrize("error", [PermanentError("secret parameter missing"), KeyError("bug")])

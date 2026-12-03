@@ -1,4 +1,4 @@
-# Reliability: retries, backoff, queue tuning and failiure frills
+# Reliability: retries, backoff, queue tuning and failure drills
 
 Retry settings decide whether a blip heals itself or floods the dead-letter queue (DLQ), so each one here was chosen on purpose. The values live in `template.yaml` and `src/webhook_gateway/common/clients.py`, design note section 9 has them in brief, and the checks listed at the end fail if any of them drifts from this page.
 
@@ -13,7 +13,7 @@ Retry settings decide whether a blip heals itself or floods the dead-letter queu
 | A message that can never succeed: not a queue message, or an error marked permanent | nothing | at once: the processor parks it in the DLQ with `error_type` and `error_reason` |
 | Two copies of one event at once: the second finds the first's claim | SQS, after 180 s | by then the first has completed the event, so the second is skipped as a duplicate |
 
-From the DLQ, `make dlq-inspect` counts what's there and `make replay` sends chosen messages back. [ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md) explains why that tool, and not SQS's own redrive.
+The DLQ alarm emails as soon as a message arrives there (design note section 11). From the DLQ, `make dlq-inspect` counts what's there and `make replay` sends chosen messages back. [ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md) explains why that tool, and not SQS's own redrive.
 
 ## The settings
 

@@ -1,10 +1,12 @@
-"""Cost, safety and retry guardrails over template.yaml, as rules for each type (WG-14, WG-18).
+"""Cost, safety and retry guardrails over template.yaml, as rules for each type (WG-14 to WG-22).
 
 A rule names the resource types it covers, so it applies to the first table or bucket
 the moment a later ticket adds one. A failure names the resource, its line and the
 rule it broke.
 """
 
+import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import inf
@@ -13,6 +15,8 @@ from typing import Any
 
 import pytest
 from cfnlint.decode import decode_str
+
+from webhook_gateway.common.metrics import METRICS, billed
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "template.yaml"
@@ -24,7 +28,11 @@ HTTP_APIS = frozenset({"AWS::Serverless::HttpApi"})
 QUEUES = frozenset({"AWS::SQS::Queue"})
 TABLES = frozenset({"AWS::DynamoDB::Table", "AWS::Serverless::SimpleTable"})
 BUCKETS = frozenset({"AWS::S3::Bucket"})
-TAGGED = FUNCTIONS | LOG_GROUPS | HTTP_APIS | QUEUES | TABLES | BUCKETS
+ALARMS = frozenset({"AWS::CloudWatch::Alarm"})
+TOPICS = frozenset({"AWS::SNS::Topic"})
+SUBSCRIPTIONS = frozenset({"AWS::SNS::Subscription"})
+DASHBOARDS = frozenset({"AWS::CloudWatch::Dashboard"})
+TAGGED = FUNCTIONS | LOG_GROUPS | HTTP_APIS | QUEUES | TABLES | BUCKETS | ALARMS | TOPICS
 # The Globals section that applies to each SAM resource type.
 GLOBALS = {
     "AWS::Serverless::Function": "Function",
@@ -32,6 +40,11 @@ GLOBALS = {
     "AWS::Serverless::SimpleTable": "SimpleTable",
 }
 PROJECT_TAG = ("project", "webhook-gateway")
+# CloudWatch's free tier, each month (aws.amazon.com/cloudwatch/pricing).
+FREE_CUSTOM_METRICS = 10
+FREE_ALARM_METRICS = 10  # standard resolution only
+FREE_DASHBOARDS = 3
+FREE_DASHBOARD_METRICS = 50  # each
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,48 @@ def reserves_enough_for_its_queues(function: Resource) -> bool:
     return least(function, reserved) >= sum(most(function, cap) for cap in caps)
 
 
+def standard_resolution(alarm: Resource) -> bool:
+    """The free tier's alarms: periods of a minute or more, and no Metrics Insights query."""
+    queries = alarm.properties.get("Metrics", [])
+    periods = [alarm.properties.get("Period")]
+    periods += [query.get("Period") for query in queries]
+    periods += [query.get("MetricStat", {}).get("Period") for query in queries]
+    insights = any("SELECT" in str(query.get("Expression", "")).upper() for query in queries)
+    return all(period >= 60 for period in periods if period is not None) and not insights
+
+
+def alarm_metrics(alarm: Resource) -> int:
+    """What CloudWatch bills an alarm as: each metric it reads, and 2 for anomaly bands."""
+    queries = alarm.properties.get("Metrics", [])
+    read = sum("MetricStat" in query for query in queries) or 1
+    return read + 2 * ("ThresholdMetricId" in alarm.properties)
+
+
+def notifies_a_declared_topic(alarm: Resource) -> bool:
+    actions = alarm.properties.get("AlarmActions", [])
+    declared = alarm.template.get("Resources", {})
+    return bool(actions) and all(
+        isinstance(action, Mapping) and declared.get(action.get("Ref"), {}).get("Type") in TOPICS
+        for action in actions
+    )
+
+
+def address_from_a_hidden_parameter(subscription: Resource) -> bool:
+    """A NoEcho parameter with no default: the deploy passes it, and it's never printed."""
+    found = parameter(subscription, subscription.properties.get("Endpoint"))
+    return found is not None and found.get("NoEcho") is True and "Default" not in found
+
+
+def dashboard_metrics(dashboard: Resource) -> int:
+    """The metrics a dashboard's widgets show: each row naming one, but not expressions."""
+    body = dashboard.properties.get("DashboardBody", "{}")
+    if isinstance(body, Mapping):  # !Sub: its placeholders don't change the JSON's shape
+        body = body["Fn::Sub"]
+    widgets = json.loads(re.sub(r"\$\{[^}]*\}", "x", body)).get("widgets", [])
+    rows = [row for widget in widgets for row in widget.get("properties", {}).get("metrics", [])]
+    return sum(isinstance(row[0], str) for row in rows)
+
+
 def tagged(resource: Resource) -> bool:
     tags = resource.properties.get("Tags", {})
     if isinstance(tags, list):  # plain CloudFormation: [{Key, Value}]; SAM: a map
@@ -352,6 +407,37 @@ RULES = [
             <= {None, "Delete"}
         ),
     ),
+    # Alarms, their emails and the dashboard (design note section 11)
+    Rule(
+        "alarm-standard-resolution",
+        "every alarm reads whole minutes of plain metrics: only those are in the free tier",
+        ALARMS,
+        standard_resolution,
+    ),
+    Rule(
+        "alarm-notifies",
+        "every alarm sends its state to a topic the stack declares",
+        ALARMS,
+        notifies_a_declared_topic,
+    ),
+    Rule(
+        "email-subscriptions-only",
+        "every subscription is by email: SMS and the rest are billed per message",
+        SUBSCRIPTIONS,
+        lambda r: r.properties.get("Protocol") in {"email", "email-json"},
+    ),
+    Rule(
+        "no-address-in-the-template",
+        "every subscription's address comes from a NoEcho parameter with no default",
+        SUBSCRIPTIONS,
+        address_from_a_hidden_parameter,
+    ),
+    Rule(
+        "dashboard-free-tier",
+        "every dashboard shows at most the 50 metrics the free tier allows",
+        DASHBOARDS,
+        lambda r: dashboard_metrics(r) <= FREE_DASHBOARD_METRICS,
+    ),
     # Cost tracking
     Rule(
         "tagged",
@@ -402,6 +488,35 @@ def test_every_resource_type_in_the_template_has_been_considered(template: dict[
     used = {resource.type for resource in resources(template)}
 
     assert used <= considered, f"decide which guardrails apply to {sorted(used - considered)}"
+
+
+# The free tier's limits for the whole account, not one resource: one stage uses them all.
+
+
+def billed_alarm_metrics(template: Mapping[str, Any]) -> int:
+    return sum(alarm_metrics(r) for r in resources(template) if r.type in ALARMS)
+
+
+def test_the_alarms_fit_in_the_free_tier(template: dict[str, Any]) -> None:
+    assert billed_alarm_metrics(template) <= FREE_ALARM_METRICS
+
+
+def test_the_dashboards_fit_in_the_free_tier(template: dict[str, Any]) -> None:
+    assert sum(r.type in DASHBOARDS for r in resources(template)) <= FREE_DASHBOARDS
+
+
+def test_the_custom_metrics_fit_in_the_free_tier() -> None:
+    # Each name and dimension value combination is billed as a metric (common/metrics.py).
+    assert billed() <= FREE_CUSTOM_METRICS
+
+
+def test_no_metric_dimension_could_hold_an_event_or_subject_id() -> None:
+    dimensions = {"service"} | {name for m in METRICS.values() for name in m.dimensions}
+    values = [values for m in METRICS.values() for values in m.dimensions.values()]
+
+    assert not [name for name in dimensions if re.search(r"id$", name, re.IGNORECASE)]
+    # Each dimension takes only the values declared for it, never one made per request.
+    assert all(len(declared) <= FREE_CUSTOM_METRICS for declared in values)
 
 
 # Each rule catches what it forbids, including on resource types the template doesn't
@@ -475,6 +590,37 @@ LIMIT = {"Ref": "Limit"}
 def with_limit(allowed: Mapping[str, int], template: dict[str, Any]) -> dict[str, Any]:
     """`template` with Limit, a Number parameter: `allowed` says what a deploy may pass."""
     return template | {"Parameters": {"Limit": {"Type": "Number", "Default": 5} | dict(allowed)}}
+
+
+ALARM = "AWS::CloudWatch::Alarm"
+SUBSCRIPTION = "AWS::SNS::Subscription"
+DASHBOARD = "AWS::CloudWatch::Dashboard"
+STAT = {"MetricStat": {"Metric": {"MetricName": "Errors"}, "Period": 60, "Stat": "Sum"}}
+
+
+def alarming(actions: list[Any]) -> dict[str, Any]:
+    """Thing, an alarm with `actions`, and Topic, a topic the stack declares."""
+    alarm = {"Type": ALARM, "Properties": {"AlarmActions": actions}}
+    return {"Resources": {"Thing": alarm, "Topic": {"Type": "AWS::SNS::Topic"}}}
+
+
+def emailing(address: Mapping[str, Any]) -> dict[str, Any]:
+    """Thing, a subscription emailing the address parameter Address, declared as `address`."""
+    subscription = one(SUBSCRIPTION, {"Protocol": "email", "Endpoint": {"Ref": "Address"}})
+    return subscription | {"Parameters": {"Address": {"Type": "String"} | dict(address)}}
+
+
+def showing(rows: list[Any]) -> dict[str, Any]:
+    """Thing, a dashboard with one widget of `rows`."""
+    body = json.dumps({"widgets": [{"type": "metric", "properties": {"metrics": rows}}]})
+    return one(DASHBOARD, {"DashboardBody": body})
+
+
+def queue_depths(count: int) -> list[Any]:
+    return [
+        ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", f"q{n}"]
+        for n in range(count)
+    ]
 
 
 BREAKS = [
@@ -629,6 +775,45 @@ BREAKS = [
         ),
         id="reserved-below-two-caps",
     ),
+    pytest.param("alarm-standard-resolution", one(ALARM, {"Period": 10}), id="alarm-10-s"),
+    pytest.param(
+        "alarm-standard-resolution",
+        one(
+            ALARM, {"Metrics": [{"Id": "m"} | {"MetricStat": STAT["MetricStat"] | {"Period": 30}}]}
+        ),
+        id="alarm-metric-30-s",
+    ),
+    pytest.param(
+        "alarm-standard-resolution",
+        one(
+            ALARM, {"Metrics": [{"Id": "q", "Expression": 'SELECT AVG(Errors) FROM "AWS/Lambda"'}]}
+        ),
+        id="alarm-metrics-insights",
+    ),
+    pytest.param("alarm-notifies", alarming([]), id="alarm-silent"),
+    pytest.param(
+        "alarm-notifies",
+        alarming(["arn:aws:sns:eu-west-2:000000000000:elsewhere"]),
+        id="alarm-to-a-topic-not-in-the-stack",
+    ),
+    pytest.param(
+        "email-subscriptions-only",
+        one(SUBSCRIPTION, {"Protocol": "sms"}),
+        id="subscription-sms",
+    ),
+    pytest.param(
+        "no-address-in-the-template",
+        one(SUBSCRIPTION, {"Protocol": "email", "Endpoint": "alerts@example.com"}),
+        id="address-written-in",
+    ),
+    pytest.param(
+        "no-address-in-the-template",
+        emailing({"NoEcho": True, "Default": "alerts@example.com"}),
+        id="address-as-a-default",
+    ),
+    pytest.param("no-address-in-the-template", emailing({}), id="address-echoed"),
+    pytest.param("dashboard-free-tier", showing(queue_depths(51)), id="dashboard-51-metrics"),
+    pytest.param("tagged", one(ALARM, {}), id="alarm-untagged"),
     pytest.param("tagged", one("AWS::SQS::Queue", {}), id="queue-untagged"),
     pytest.param(
         "tagged",
@@ -638,6 +823,21 @@ BREAKS = [
 ]
 
 KEEPS = [
+    pytest.param("alarm-standard-resolution", one(ALARM, {"Period": 60}), id="alarm-1-minute"),
+    pytest.param(
+        "alarm-standard-resolution",
+        one(ALARM, {"Metrics": [{"Id": "m"} | STAT, {"Id": "e", "Expression": "m * 2"}]}),
+        id="alarm-metric-math",
+    ),
+    pytest.param("alarm-notifies", alarming([{"Ref": "Topic"}]), id="alarm-to-the-stacks-topic"),
+    pytest.param(
+        "no-address-in-the-template", emailing({"NoEcho": True}), id="address-passed-hidden"
+    ),
+    pytest.param(
+        "dashboard-free-tier",
+        showing([*queue_depths(50), [{"expression": "q0 + q1", "id": "both"}]]),
+        id="dashboard-50-metrics-and-an-expression",
+    ),
     pytest.param(
         "arm64",
         with_globals("Function", {"Architectures": ["arm64"]}, one(SAM_FUNCTION, {})),
@@ -709,6 +909,24 @@ def test_each_rule_names_the_resource_that_breaks_it(
 @pytest.mark.parametrize(("rule_id", "template"), KEEPS)
 def test_each_rule_accepts_what_it_asks_for(rule_id: str, template: dict[str, Any]) -> None:
     assert broken(BY_ID[rule_id], template) == []
+
+
+def test_an_alarm_is_billed_for_each_metric_it_reads_and_two_more_for_anomaly_bands() -> None:
+    def billed_as(properties: Mapping[str, Any]) -> int:
+        (alarm,) = resources(one(ALARM, properties))
+        return alarm_metrics(alarm)
+
+    band = {"Id": "band", "Expression": "ANOMALY_DETECTION_BAND(m)"}
+
+    assert billed_as({"MetricName": "Errors"}) == 1
+    assert billed_as({"Metrics": [{"Id": "m"} | STAT, {"Id": "n"} | STAT]}) == 2
+    assert billed_as({"Metrics": [{"Id": "m"} | STAT, band], "ThresholdMetricId": "band"}) == 3
+
+
+def test_eleven_alarm_metrics_are_one_more_than_the_free_tier() -> None:
+    alarms = {f"Alarm{n}": {"Type": ALARM, "Properties": {}} for n in range(11)}
+
+    assert billed_alarm_metrics({"Resources": alarms}) == FREE_ALARM_METRICS + 1
 
 
 def test_a_failure_points_at_the_line_in_template_yaml() -> None:

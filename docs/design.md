@@ -173,13 +173,35 @@ Every access is by key, so nothing ever scans the table.
 - Floods are capped by API throttling and reserved concurrency.
 - Logs never contain signatures, secrets, raw bodies or full header sets.
 - Each function has its own least-privilege IAM role. CI deploys through GitHub OIDC, so the repo holds no AWS keys.
-- The public repo and its Actions logs never contain the endpoint URL, the AWS account ID or email addresses.
+- The public repo and its Actions logs never contain the endpoint URL, the AWS account ID or a real email address. Examples use example.com, and a test checks every file.
 ## 11. Observability
  
 - **Logs:** JSON lines through Powertools Logger, with `service`, `stage`, `provider`, `correlation_id` and `event_id`. Each function writes one summary line per event, and logs are kept for 7 days.
-- **Metrics:** EMF metrics, with at most 10 metric and dimension combinations in total: `Accepted`, `Rejected` by reason, `Duplicates`, `DeadLettered` and `EndToEndLatency` (`processed_at` minus `received_at`).
-- **Alarms** go to an SNS email topic: DLQ depth above 0, processor errors, ingest 5xx responses, Lambda throttles and the age of the oldest message.
-- **Dashboard:** one CloudWatch dashboard showing requests, error rates, p95 duration, queue depth and DLQ depth.
+- **Metrics:** EMF lines in each function's logs, in the namespace `WebhookGateway/<stage>`, each with the dimension `service` (`ingest` or `processor`). CloudWatch bills every metric and dimension value combination as a custom metric of its own, so `common/metrics.py` declares all of them: 9 of the free tier's 10.
+
+  | Metric | Published | Other dimensions | Combinations |
+  |---|---|---|---|
+  | `Accepted` | by ingest, for each 202 | none | 1 |
+  | `Rejected` | by ingest, for each 4xx | `reason`: the response's `error` | 5 |
+  | `Duplicates` | by the processor, for each duplicate claim | none | 1 |
+  | `DeadLettered` | by the processor, for each message it parks itself | none | 1 |
+  | `EndToEndLatency` | by the processor, for each event it completes: `processed_at` minus `received_at`, in milliseconds | none | 1 |
+
+  No event or subject ID is ever a dimension: each dimension takes only the values declared for it. A 5xx isn't a rejection, as the API's own `5xx` metric counts it. `DeadLettered` counts only what the processor parks; a message SQS moves after 5 receives shows in the DLQ alarm instead.
+- **Alarms** watch metrics AWS publishes for free, at standard resolution, and email one SNS topic: 6 of the free tier's 10.
+
+  | Alarm | Fires when, over 5 minutes |
+  |---|---|
+  | DLQ not empty | the DLQ's `ApproximateNumberOfMessagesVisible` is above 0 |
+  | Processor errors | the processor's `Errors` is above 0: a whole batch failed or timed out |
+  | Ingest 5xx | the API's `5xx` is above 0 |
+  | Ingest throttles, processor throttles | the function's `Throttles` is above 0 |
+  | Oldest message | the main queue's `ApproximateAgeOfOldestMessage` is above 900 s, longer than a message's 5 receives take |
+
+  The address is `ALARM_EMAIL` in `.env`, passed at deploy time to the template's `AlarmEmail` parameter, which is NoEcho and has no default. It is never in the template or `samconfig.toml`. AWS emails a confirmation link first, and nothing arrives until it's clicked.
+- **Dashboard:** one CloudWatch dashboard, `webhook-gateway-<stage>`, showing requests, error rates, p95 duration (each function's, and end to end), queue depth and DLQ depth. It uses 12 metrics, of the 50 the free tier allows on each of its 3 dashboards.
+
+`tests/infra/test_guardrails.py` keeps the metrics, alarms and dashboards inside the free tier.
 ## 12. Cost
  
 **Targets:** about £0 for an idle month, and under £1 for a 100k-event load test. Numbers measured in the load test replace these estimates.
@@ -235,6 +257,7 @@ DynamoDB writes and CloudWatch Logs ingestion should be the biggest load-test co
 | Infrastructure as code | AWS SAM | Terraform | native Lambda tooling (`sam build`, `sam local`); |
 | Ordering | newest-wins per subject | SQS FIFO queue | FIFO limits throughput and can't fix events the provider itself sent out of order |
 | DLQ replay | our own tool, `make replay` | SQS's DLQ redrive | filters, a dry run by default and an audit line per message ([ADR 0001](adr/0001-replay-tool-over-sqs-redrive.md)) |
+| Metrics publisher | one Powertools EMF provider per function, behind `common/metrics.py` | Powertools' `Metrics` class | `Metrics` shares its metrics between instances, so ingest's dimensions would reach the processor's in one process; and the wrapper refuses any metric or value not declared, so nothing unbudgeted is billed |
 | Fault injection in the drills | botocore event hooks on the gateway's clients | botocore's Stubber | a hook fails only the calls chosen and lets the rest reach moto; a Stubber must answer every call |
  
 ## 16. Open questions
