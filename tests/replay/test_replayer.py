@@ -17,6 +17,7 @@ from webhook_gateway.common.clients import make_s3_client, make_sqs_client
 from webhook_gateway.common.envelope import Envelope, EventType, Provider
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.common.metrics import Metrics, Service
 from webhook_gateway.processor.archive import Archive
 from webhook_gateway.processor.handler import Processor
 from webhook_gateway.processor.idempotency import EventRecords
@@ -333,6 +334,7 @@ def processor(dynamodb: DynamoDBClient, archive_bucket: str, queues: Any) -> Pro
         sqs=make_sqs_client(),
         dead_letter_queue_url=queues.dlq,
         logger=logger,
+        metrics=Metrics("test", Service.PROCESSOR, io.StringIO()),
     )
 
 

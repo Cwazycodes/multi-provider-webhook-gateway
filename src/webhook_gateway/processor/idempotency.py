@@ -48,10 +48,12 @@ class Outcome(StrEnum):
 
 
 class Run(NamedTuple):
-    """What run_once did: the claim it found and, if it applied the event, the outcome."""
+    """What run_once did: the claim it found and, if it applied the event, the outcome and
+    when it completed the record."""
 
     claim: Claim
     outcome: Outcome | None = None
+    processed_at: datetime | None = None
 
 
 def epoch(moment: datetime) -> int:
@@ -77,8 +79,7 @@ class EventRecords:
         if claim not in (Claim.CLAIMED, Claim.TAKEN_OVER):
             return Run(claim)
         outcome = apply(envelope)
-        self.complete(envelope, outcome)
-        return Run(claim, outcome)
+        return Run(claim, outcome, self.complete(envelope, outcome))
 
     def claim(self, envelope: Envelope) -> Claim:
         now = self.clock()
@@ -129,7 +130,8 @@ class EventRecords:
             return Claim.BUSY
         return Claim.TAKEN_OVER
 
-    def complete(self, envelope: Envelope, outcome: Outcome) -> None:
+    def complete(self, envelope: Envelope, outcome: Outcome) -> datetime:
+        """Mark the record completed. Returns its processed_at."""
         now = self.clock()
         self.dynamodb.update_item(
             TableName=self.table_name,
@@ -146,6 +148,7 @@ class EventRecords:
                 ":expires_at": {"N": str(epoch(now + KEEP))},
             },
         )
+        return now
 
 
 def _key(envelope: Envelope) -> dict[str, AttributeValueTypeDef]:

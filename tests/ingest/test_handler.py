@@ -18,6 +18,7 @@ from webhook_gateway.common.clients import make_sqs_client
 from webhook_gateway.common.envelope import EventType, Provider
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.common.metrics import Metrics, Service
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.ingest.handler import MAX_BODY_BYTES, Ingest, create_ingest
 from webhook_gateway.ingest.secrets import CachedSecrets, StaticSecrets
@@ -71,11 +72,24 @@ def stream() -> io.StringIO:
 
 
 @pytest.fixture
-def ingest(queue_url: str, secrets: RecordingSecrets, clock: Clock, stream: io.StringIO) -> Ingest:
+def emf() -> io.StringIO:
+    """Where ingest's metrics go, as CloudWatch EMF lines."""
+    return io.StringIO()
+
+
+@pytest.fixture
+def ingest(
+    queue_url: str, secrets: RecordingSecrets, clock: Clock, stream: io.StringIO, emf: io.StringIO
+) -> Ingest:
     # A fresh service name per test: Powertools sets up each name once per process.
     logger = make_logger(f"test-{uuid4().hex[:8]}", stage="test", stream=stream)
     return Ingest(
-        queue_url=queue_url, sqs=make_sqs_client(), secrets=secrets, logger=logger, clock=clock
+        queue_url=queue_url,
+        sqs=make_sqs_client(),
+        secrets=secrets,
+        logger=logger,
+        metrics=Metrics("test", Service.INGEST, emf),
+        clock=clock,
     )
 
 
@@ -106,6 +120,11 @@ def queue_depth(queue_url: str) -> int:
 
 def lines(stream: io.StringIO) -> list[dict[str, Any]]:
     return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+
+def counted(emf: io.StringIO) -> list[dict[str, Any]]:
+    """Each EMF line's dimensions and metric values, without Powertools' _aws envelope."""
+    return [{k: v for k, v in line.items() if k != "_aws"} for line in lines(emf)]
 
 
 # Row 202 -------------------------------------------------------------------------
@@ -346,6 +365,51 @@ def test_generated_traffic_gets_the_right_status_and_never_a_5xx(
     assert queue_depth(queue_url) == accepted
 
 
+# Metrics (design note section 11) --------------------------------------------------------
+
+
+def test_an_accepted_request_counts_once_as_accepted(
+    ingest: Ingest, emf: io.StringIO, signing_secret: str
+) -> None:
+    ingest.handle(apigw_event(delivery(Provider.SHOPIFY, signing_secret)))
+
+    assert counted(emf) == [{"service": "ingest", "Accepted": [1.0]}]
+
+
+def test_each_rejection_counts_once_with_its_reason(
+    ingest: Ingest, emf: io.StringIO, signing_secret: str
+) -> None:
+    sent = delivery(Provider.STRIPE, signing_secret)
+    rejected = [
+        apigw_event(sent) | {"pathParameters": {"provider": "gitlab"}},
+        apigw_event(sent) | {"body": "x" * (MAX_BODY_BYTES + 1)},
+        apigw_event(delivery(Provider.STRIPE, signing_secret, bad_signature=1.0)),
+        apigw_event(delivery(Provider.STRIPE, signing_secret, malformed=1.0)),
+        apigw_event(delivery(Provider.STRIPE, signing_secret, schema_invalid=1.0)),
+    ]
+
+    for event in rejected:
+        ingest.handle(event)
+
+    reasons = ["unknown_provider", "too_large", "unauthorized", "malformed_json", "schema_invalid"]
+    assert counted(emf) == [
+        {"reason": reason, "service": "ingest", "Rejected": [1.0]} for reason in reasons
+    ]
+
+
+def test_a_5xx_counts_as_neither_accepted_nor_rejected(
+    ingest: Ingest, emf: io.StringIO, queue_url: str, signing_secret: str
+) -> None:
+    missing = dataclasses.replace(ingest, queue_url=queue_url.replace("events", "missing"))
+    unconfigured = dataclasses.replace(ingest, secrets=StaticSecrets({}))
+    event = apigw_event(delivery(Provider.STRIPE, signing_secret))
+
+    statuses = [answer(missing.handle(event))[0], answer(unconfigured.handle(event))[0]]
+
+    assert statuses == [503, 500]
+    assert counted(emf) == []  # the API's 5xx metric counts these, and an alarm watches it
+
+
 # Logs and wiring -------------------------------------------------------------------------
 
 
@@ -380,8 +444,8 @@ def test_create_ingest_wires_settings_a_cached_secret_source_and_the_queue(
 ) -> None:
     queue = boto3.client("sqs").create_queue(QueueName="webhook-gateway-dev-events")["QueueUrl"]
     environment = {
-        "STAGE": "dev",
-        "PARAMETER_PATH": "/webhook-gateway/dev",
+        "STAGE": "staging",  # not dev: a stage written into the code would show
+        "PARAMETER_PATH": "/webhook-gateway/staging",
         "QUEUE_URL": queue,
         "DEAD_LETTER_QUEUE_URL": queue.replace("events", "dlq"),
         "TABLE_NAME": "webhook-gateway-dev",
@@ -394,5 +458,7 @@ def test_create_ingest_wires_settings_a_cached_secret_source_and_the_queue(
     sent = next(generate(Provider.GITHUB, signing_secret, count=1, seed=1, start=SENT_AT))
 
     assert isinstance(ingest.secrets, CachedSecrets)
+    metrics = ingest.metrics
+    assert (metrics.namespace, metrics.service) == ("WebhookGateway/staging", "ingest")
     assert answer(ingest.handle(apigw_event(sent)))[0] == 202
     assert queue_depth(queue) == 1

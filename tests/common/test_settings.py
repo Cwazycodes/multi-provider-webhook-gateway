@@ -1,4 +1,4 @@
-"""Runtime settings from environment variables (WG-08)."""
+"""Runtime settings from environment variables (WG-08), and .env.example (WG-22)."""
 
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,9 @@ VALID_ENV = {
     "TABLE_NAME": "webhook-gateway-dev",
     "ARCHIVE_BUCKET": "webhook-gateway-dev-archive-000000000000",
 }
+# Read by a deploy, never by a function: template.yaml's AlarmEmail (WG-22). example.com
+# is reserved for examples, so it's no one's inbox.
+DEPLOY_ENV = {"ALARM_EMAIL": "alerts@example.com"}
 
 
 @pytest.fixture
@@ -97,7 +100,7 @@ def test_env_example_documents_every_setting() -> None:
         if line and not line.startswith("#")
     }
 
-    assert dict(assignments.values()) == VALID_ENV
+    assert dict(assignments.values()) == VALID_ENV | DEPLOY_ENV
     undocumented = [
         name for number, (name, _) in assignments.items() if not lines[number - 1].startswith("#")
     ]

@@ -22,6 +22,7 @@ from webhook_gateway.common.clients import make_s3_client, make_sqs_client
 from webhook_gateway.common.envelope import Envelope, EventType, Provider
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.common.metrics import Metrics, Service
 from webhook_gateway.processor.archive import Archive
 from webhook_gateway.processor.handler import Processor, handler, processor_from_environment
 from webhook_gateway.processor.idempotency import EventRecords
@@ -56,12 +57,19 @@ def stream() -> io.StringIO:
 
 
 @pytest.fixture
+def emf() -> io.StringIO:
+    """Where the processor's metrics go, as CloudWatch EMF lines."""
+    return io.StringIO()
+
+
+@pytest.fixture
 def processor(
     dynamodb: DynamoDBClient,
     archive_bucket: str,
     dead_letter_queue: str,
     clock: Clock,
     stream: io.StringIO,
+    emf: io.StringIO,
 ) -> Processor:
     # A fresh service name per test: Powertools sets up each name once per process.
     logger = make_logger(f"test-{uuid4().hex[:8]}", stage="test", stream=stream)
@@ -72,6 +80,7 @@ def processor(
         sqs=make_sqs_client(),
         dead_letter_queue_url=dead_letter_queue,
         logger=logger,
+        metrics=Metrics("test", Service.PROCESSOR, emf),
     )
 
 
@@ -408,7 +417,7 @@ def test_a_poison_message_is_dead_lettered_with_its_reason_then_acknowledged(
 
 
 def test_a_poison_message_the_dlq_cant_take_is_retried_instead(
-    processor: Processor, dead_letter_queue: str
+    processor: Processor, dead_letter_queue: str, emf: io.StringIO
 ) -> None:
     missing = dataclasses.replace(
         processor, dead_letter_queue_url=dead_letter_queue.replace("dlq", "missing")
@@ -416,6 +425,7 @@ def test_a_poison_message_the_dlq_cant_take_is_retried_instead(
     poison = record("{not json")
 
     assert missing.handle(batch(poison)) == failed(poison)
+    assert emf.getvalue() == ""  # not dead-lettered, so not counted as dead-lettered
 
 
 # The ticket's "done when" ----------------------------------------------------------------
@@ -509,6 +519,38 @@ def test_after_a_batch_the_archive_holds_every_raw_body_under_its_partition(
     }
 
 
+# Metrics (design note section 11) --------------------------------------------------------
+
+
+def test_a_batch_publishes_its_metrics_as_one_line(
+    processor: Processor, dynamodb: DynamoDBClient, emf: io.StringIO, clock: Clock
+) -> None:
+    paid = envelope(received_at=START - timedelta(milliseconds=2500))  # completed at START
+    busy = envelope(key="evt_2")
+    EventRecords(dynamodb, TABLE, clock).claim(busy)  # another invocation is applying it
+
+    processor.handle(batch(queued(paid), queued(envelope()), queued(busy), record("{not json")))
+
+    (line,) = lines(emf)
+    assert {k: v for k, v in line.items() if k != "_aws"} == {
+        "service": "processor",
+        "EndToEndLatency": [2500.0],  # processed_at minus received_at, in milliseconds
+        "Duplicates": [1.0],
+        "DeadLettered": [1.0],
+    }
+
+
+def test_a_batch_with_nothing_to_count_publishes_nothing(
+    processor: Processor, dynamodb: DynamoDBClient, emf: io.StringIO, clock: Clock
+) -> None:
+    busy = envelope()
+    EventRecords(dynamodb, TABLE, clock).claim(busy)
+
+    processor.handle(batch(queued(busy)))
+
+    assert emf.getvalue() == ""
+
+
 # Logs and wiring -------------------------------------------------------------------------
 
 
@@ -557,8 +599,8 @@ def environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[None]:
     settings = {
-        "STAGE": "dev",
-        "PARAMETER_PATH": "/webhook-gateway/dev",
+        "STAGE": "staging",  # not dev: a stage written into the code would show
+        "PARAMETER_PATH": "/webhook-gateway/staging",
         "QUEUE_URL": dead_letter_queue.replace("dlq", "events"),
         "DEAD_LETTER_QUEUE_URL": dead_letter_queue,
         "TABLE_NAME": TABLE,
@@ -579,6 +621,8 @@ def test_the_entry_point_builds_one_processor_from_the_settings(
     assert handler(batch(paid), None) == failed()
     assert handler(batch(poison), None) == failed()
     assert processor_from_environment.cache_info().misses == 1  # built once, used twice
+    metrics = processor_from_environment().metrics
+    assert (metrics.namespace, metrics.service) == ("WebhookGateway/staging", "processor")
     assert table(dynamodb)["EVENT#stripe:evt_1"]["outcome"] == "applied"
     assert len(dead_letters(dead_letter_queue)) == 1
     assert len(archived(archive_bucket)) == 1  # the poison batch had nothing to archive

@@ -20,6 +20,7 @@ from cfnlint.decode import decode_str
 from webhook_gateway.common.clients import make_dynamodb_client, make_s3_client, make_sqs_client
 from webhook_gateway.common.envelope import Provider
 from webhook_gateway.common.log import make_logger
+from webhook_gateway.common.metrics import Metrics, Service
 from webhook_gateway.ingest.handler import Ingest
 from webhook_gateway.ingest.secrets import CachedSecrets, StaticSecrets
 from webhook_gateway.local.aws import REGION
@@ -94,6 +95,7 @@ class LocalGateway:
     visibility: timedelta  # the main queue's visibility timeout
     clock: Clock
     logs: io.StringIO  # every line both functions log
+    metrics: io.StringIO  # every EMF line both functions publish
 
     @classmethod
     def start(cls, secrets: Mapping[Provider, str], clock: Clock) -> Self:
@@ -122,7 +124,7 @@ class LocalGateway:
         )
         s3.create_bucket(Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION})
 
-        logs = io.StringIO()
+        logs, metrics = io.StringIO(), io.StringIO()
         run = uuid4().hex[:8]  # Powertools sets up each service name once per process
         signing = StaticSecrets({provider: [secret] for provider, secret in secrets.items()})
         ingest = Ingest(
@@ -130,6 +132,7 @@ class LocalGateway:
             sqs=sqs,
             secrets=CachedSecrets(signing, clock=clock),
             logger=make_logger(f"ingest-{run}", STAGE, stream=logs),
+            metrics=Metrics(STAGE, Service.INGEST, metrics),
             clock=clock,
         )
         processor = Processor(
@@ -139,9 +142,10 @@ class LocalGateway:
             sqs=sqs,
             dead_letter_queue_url=dlq_url,
             logger=make_logger(f"processor-{run}", STAGE, stream=logs),
+            metrics=Metrics(STAGE, Service.PROCESSOR, metrics),
         )
         visibility = timedelta(seconds=events["VisibilityTimeout"])
-        return cls(ingest, processor, sqs, queue_url, dlq_url, visibility, clock, logs)
+        return cls(ingest, processor, sqs, queue_url, dlq_url, visibility, clock, logs, metrics)
 
     def send(self, delivery: Delivery) -> dict[str, Any]:
         """API Gateway's part: `delivery` to ingest, at the time it was sent. Ingest's answer."""

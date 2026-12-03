@@ -72,6 +72,11 @@ _RESPONSES: Final[tuple[tuple[type[GatewayError], HTTPStatus, str], ...]] = (
     (TransientError, HTTPStatus.SERVICE_UNAVAILABLE, "try_again"),
 )
 
+# The "error" of every 4xx: the request was refused, rather than the gateway failing.
+REJECTIONS: Final = frozenset(
+    code for _, status, code in _RESPONSES if status < HTTPStatus.INTERNAL_SERVER_ERROR
+)
+
 
 def error_response(error: Exception) -> ErrorResponse:
     """What ingest answers when handling a request raised `error`."""

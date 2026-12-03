@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 from cfnlint.decode import decode_str
 
 from webhook_gateway.common.clients import RETRIES
+from webhook_gateway.common.metrics import METRICS, Name, namespace
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.processor.idempotency import LOCK
 from webhook_gateway.replay.cli import queue_name
@@ -200,6 +202,125 @@ def test_archived_objects_expire_after_30_days_and_stalled_uploads_after_1() -> 
             }
         ]
     }
+
+
+# Alarms, their emails and the dashboard (design note section 11) ---------------------
+
+# Each alarm: the AWS metric it watches, of which resource, by which statistic, above what.
+ALARMS = {
+    "DeadLetterQueueAlarm": (
+        "AWS/SQS",
+        "ApproximateNumberOfMessagesVisible",
+        {"QueueName": {"Fn::GetAtt": ["DeadLetterQueue", "QueueName"]}},
+        "Maximum",
+        0,
+    ),
+    "ProcessorErrorsAlarm": (
+        "AWS/Lambda",
+        "Errors",
+        {"FunctionName": {"Ref": "ProcessorFunction"}},
+        "Sum",
+        0,
+    ),
+    "Ingest5xxAlarm": ("AWS/ApiGateway", "5xx", {"ApiId": {"Ref": "WebhookApi"}}, "Sum", 0),
+    "IngestThrottlesAlarm": (
+        "AWS/Lambda",
+        "Throttles",
+        {"FunctionName": {"Ref": "IngestFunction"}},
+        "Sum",
+        0,
+    ),
+    "ProcessorThrottlesAlarm": (
+        "AWS/Lambda",
+        "Throttles",
+        {"FunctionName": {"Ref": "ProcessorFunction"}},
+        "Sum",
+        0,
+    ),
+    "OldestMessageAlarm": (
+        "AWS/SQS",
+        "ApproximateAgeOfOldestMessage",
+        {"QueueName": {"Fn::GetAtt": ["EventsQueue", "QueueName"]}},
+        "Maximum",
+        900,
+    ),
+}
+
+
+def alarms() -> dict[str, dict[str, Any]]:
+    return {name: r["Properties"] for name, r in resources("AWS::CloudWatch::Alarm").items()}
+
+
+def test_the_alarms_watch_what_the_design_note_lists() -> None:
+    watched = {
+        name: (
+            alarm["Namespace"],
+            alarm["MetricName"],
+            {dimension["Name"]: dimension["Value"] for dimension in alarm["Dimensions"]},
+            alarm["Statistic"],
+            alarm["Threshold"],
+        )
+        for name, alarm in alarms().items()
+    }
+
+    assert watched == ALARMS
+
+
+def test_each_alarm_fires_on_one_bad_5_minutes_emails_the_topic_and_is_quiet_when_idle() -> None:
+    for name, alarm in alarms().items():
+        assert (alarm["Period"], alarm["EvaluationPeriods"]) == (300, 1), name
+        assert alarm["ComparisonOperator"] == "GreaterThanThreshold", name
+        # An idle gateway publishes no data points, and that's healthy, not unknown.
+        assert alarm["TreatMissingData"] == "notBreaching", name
+        assert alarm["AlarmActions"] == [{"Ref": "AlarmTopic"}], name
+
+
+def test_a_message_is_too_old_only_once_it_has_outlived_its_5_receives() -> None:
+    queue = properties("EventsQueue")
+    retried_for = queue["RedrivePolicy"]["maxReceiveCount"] * queue["VisibilityTimeout"]
+
+    assert alarms()["OldestMessageAlarm"]["Threshold"] == retried_for  # 900 s
+
+
+def test_alarms_email_an_address_the_deploy_passes_and_cloudformation_never_shows() -> None:
+    address = template()["Parameters"]["AlarmEmail"]
+
+    assert properties("AlarmEmailSubscription") == {
+        "TopicArn": {"Ref": "AlarmTopic"},
+        "Protocol": "email",
+        "Endpoint": {"Ref": "AlarmEmail"},
+    }
+    assert address["NoEcho"] is True
+    assert "Default" not in address
+
+
+def dashboard() -> dict[str, dict[str, Any]]:
+    """Each widget's properties, by title, with every ${Name} in the body read as Name."""
+    body = properties("Dashboard")["DashboardBody"]["Fn::Sub"]
+    widgets = json.loads(re.sub(r"\$\{([^}]*)\}", r"\1", body))["widgets"]
+    return {widget["properties"]["title"]: widget["properties"] for widget in widgets}
+
+
+def shown(widget: dict[str, Any]) -> list[list[Any]]:
+    """The metric rows of a widget, leaving out its expressions."""
+    return [row for row in widget["metrics"] if isinstance(row[0], str)]
+
+
+def test_the_dashboard_shows_requests_error_rates_p95_durations_and_both_queues() -> None:
+    widgets = dashboard()
+
+    assert list(widgets) == ["Requests", "Error rates", "p95 duration", "Queue depth", "DLQ depth"]
+    assert widgets["p95 duration"]["stat"] == "p95"
+    assert [row[3] for row in shown(widgets["Queue depth"])] == ["EventsQueue.QueueName"]
+    assert [row[3] for row in shown(widgets["DLQ depth"])] == ["DeadLetterQueue.QueueName"]
+
+
+def test_the_dashboards_own_metrics_are_ones_the_functions_publish() -> None:
+    ours = [row for w in dashboard().values() for row in shown(w) if row[0] == namespace("Stage")]
+
+    assert [row[1] for row in ours] == ["Accepted", "EndToEndLatency"]
+    for row in ours:  # by name, and by the dimension Powertools gives it
+        assert row[2:4] == ["service", METRICS[Name(row[1])].service]
 
 
 # Wiring ---------------------------------------------------------------------------------

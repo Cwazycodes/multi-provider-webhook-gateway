@@ -220,7 +220,7 @@ def test_an_event_delivered_five_times_is_applied_once(worker: EventRecords) -> 
 
     runs = [worker.run_once(envelope(), apply) for _ in range(5)]
 
-    assert runs == [Run(Claim.CLAIMED, Outcome.APPLIED)] + [Run(Claim.DUPLICATE)] * 4
+    assert runs == [Run(Claim.CLAIMED, Outcome.APPLIED, START)] + [Run(Claim.DUPLICATE)] * 4
     assert apply.runs == 1
 
 
@@ -236,7 +236,7 @@ def test_a_delivery_that_arrives_mid_apply_never_applies_it(
 
     run = worker.run_once(envelope(), apply_while_another_delivery_arrives)
 
-    assert run == Run(Claim.CLAIMED, Outcome.APPLIED)
+    assert run == Run(Claim.CLAIMED, Outcome.APPLIED, START)
     assert seen == [Run(Claim.BUSY)]
     assert second_apply.runs == 0
     assert record(dynamodb)["status"] == {"S": "COMPLETED"}
@@ -254,7 +254,8 @@ def test_after_a_crash_the_event_is_applied_once_the_lock_expires(
 
     assert other_worker.run_once(envelope(), apply) == Run(Claim.BUSY)
     clock.now += LOCK
-    assert other_worker.run_once(envelope(), apply) == Run(Claim.TAKEN_OVER, Outcome.APPLIED)
+    taken_over = Run(Claim.TAKEN_OVER, Outcome.APPLIED, START + LOCK)
+    assert other_worker.run_once(envelope(), apply) == taken_over
     assert worker.run_once(envelope(), apply) == Run(Claim.DUPLICATE)
 
 
@@ -264,5 +265,6 @@ def test_the_record_keeps_what_applying_returned(
 ) -> None:
     run = worker.run_once(envelope(), Step(outcome))
 
-    assert run == Run(Claim.CLAIMED, outcome)
+    assert run == Run(Claim.CLAIMED, outcome, START)
     assert record(dynamodb)["outcome"] == {"S": outcome.value}
+    assert record(dynamodb)["processed_at"] == {"S": "2026-11-17T10:00:00.000000Z"}  # START

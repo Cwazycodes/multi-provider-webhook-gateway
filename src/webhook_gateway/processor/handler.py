@@ -7,6 +7,7 @@ exception, since nothing is applied before its raw copy is kept.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,6 +19,7 @@ from webhook_gateway.common.clients import make_dynamodb_client, make_s3_client,
 from webhook_gateway.common.errors import Disposition, PermanentError, disposition
 from webhook_gateway.common.log import make_logger
 from webhook_gateway.common.message import QueueMessage
+from webhook_gateway.common.metrics import Metrics, Name, Service
 from webhook_gateway.common.settings import Settings
 from webhook_gateway.processor.archive import Archive
 from webhook_gateway.processor.idempotency import Claim, EventRecords
@@ -38,6 +40,7 @@ class Processor:
     sqs: SQSClient
     dead_letter_queue_url: str
     logger: Logger
+    metrics: Metrics
 
     def handle(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """One batch from Lambda's SQS trigger in; the messages to deliver again out."""
@@ -57,6 +60,7 @@ class Processor:
                 for record, message in zip(records, messages, strict=True)
                 if not self._settle(record, message)
             ]
+        self.metrics.flush()  # the batch's metrics, as one line
         return {"batchItemFailures": [{"itemIdentifier": message_id} for message_id in retry]}
 
     def _settle(self, record: Mapping[str, Any], message: QueueMessage | PermanentError) -> bool:
@@ -82,6 +86,11 @@ class Processor:
             if run.claim is Claim.BUSY:  # another invocation holds a live lock: try again later
                 self.logger.info("busy", extra=summary)
                 return False
+            if run.claim is Claim.DUPLICATE:
+                self.metrics.record(Name.DUPLICATES)
+            if run.processed_at is not None:  # this invocation completed it
+                latency = run.processed_at - envelope.received_at
+                self.metrics.record(Name.END_TO_END_LATENCY, latency / timedelta(milliseconds=1))
             self.logger.info("processed", extra=summary)
             return True
 
@@ -91,6 +100,7 @@ class Processor:
             return False
         try:
             self._dead_letter(record, error)
+            self.metrics.record(Name.DEAD_LETTERED)
         except Exception:  # the message isn't parked anywhere yet, so SQS must keep it
             self.logger.exception("retrying", extra={"reason": "the DLQ refused the message"})
             return False
@@ -140,6 +150,7 @@ def create_processor(settings: Settings) -> Processor:
         sqs=make_sqs_client(),
         dead_letter_queue_url=settings.dead_letter_queue_url,
         logger=make_logger("processor", settings.stage),
+        metrics=Metrics(settings.stage, Service.PROCESSOR),
     )
 
 
